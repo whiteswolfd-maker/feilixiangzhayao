@@ -1,0 +1,53 @@
+# PBXW-115 aluminized explosive, effective Miller afterburn model.
+#
+# The material constants are Table 4.2 of Yue (2017); the afterburn values are
+# the effective ones actually used by the production LS-DYNA decks:
+#   Q0_eff = 1 GPa, QA_eff = 0.02 with p in Mbar, E0 = 6 GPa.
+# They are NOT the paper-nominal Q0=6 GPa / QA=0.0655; see
+# docs/nonideal_replacement_plan.md.
+#
+# R50 trains; R100 is the zero-shot test case.  Caches are version 8 and
+# record product_model="miller".
+inherits: _tmp_single_r50_bounded_cheb_logp.yaml
+
+contact_air:
+  precursor:
+    material_source: "Yue 2017 Table 4.2; production deck Q0_eff=1 GPa, QA_eff=0.02 (p in Mbar)"
+    material_source_verified: false
+    product_model: miller
+    shock_model: strong
+    epsilon_denominator_factor: 200.0
+    afterburn:
+      Q0_pa: 1.0e9
+      QA_per_us: 0.02
+      QM: 0.68
+      QN: 0.185
+      E0_pa: 6.0e9
+      rate_pressure_scale_pa: 1.0e11
+    jwl:
+      A: 3.729e11
+      B: 5.412e9
+      C: null
+      R1: 4.453
+      R2: 1.102
+      omega: 0.344
+      rho_tnt: 1792.0
+    detonation:
+      velocity: 5945.16
+      cj_pressure: 1.81157e10
+      cj_density: 2509.9
+    air:
+      density: 1.225
+      pressure: 101320.0
+      gamma: 1.4
+
+  contact_interval:
+    event_search_window_s: 5.0e-5
+
+  cases:
+    - {case_id: r50_pbxw115_q0p1, role: train, charge_radius_m: 0.050,
+       cache: outputs/nonideal/cache/r50_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: test, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1.npz, synthetic: false}
+
+  output_dir: outputs/contact_air_pbxw115

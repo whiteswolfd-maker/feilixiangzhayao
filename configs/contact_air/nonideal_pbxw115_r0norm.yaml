@@ -1,0 +1,9 @@
+# Experiment B: dimensionless R0/R_sep input instead of raw metres.
+# The design document identifies raw R0 as the main R100 zero-shot limiter.
+inherits: nonideal_pbxw115.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_r0norm
+  networks:
+    contact:
+      r0_input: separation_radius

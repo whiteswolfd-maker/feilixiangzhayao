@@ -1,0 +1,9 @@
+# Experiment A: log-ratio normalization for the interface and RH pressure
+# losses, so the low-overpressure far field is weighted like a relative error.
+# Everything else is the baseline non-ideal PBXW-115 configuration.
+inherits: nonideal_pbxw115.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_logboundary
+  training:
+    pressure_boundary_loss: log

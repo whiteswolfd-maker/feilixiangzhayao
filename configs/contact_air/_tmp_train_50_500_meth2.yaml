@@ -1,0 +1,26 @@
+# Temporary 10-case training config for the new METH=2/TSSFAC=0.2 data.
+# Trains R50-R500; the R550-R1000 band was removed on 2026-11-23.
+inherits: split_train_r50_500_fullframes_similarity.yaml
+
+contact_air:
+  precursor:
+    # Provenance label only; the template deck is not part of this project.
+    material_source: "R50 ideal template deck"
+    material_source_verified: false
+  output_dir: outputs/contact_air_meth2_50_500_try
+  cases:
+    - {case_id: r50_full, role: train, charge_radius_m: 0.050, cache: outputs/fullframes/cache/r50_full.npz, synthetic: false}
+    - {case_id: r100_full, role: train, charge_radius_m: 0.100, cache: outputs/fullframes/cache/r100_full.npz, synthetic: false}
+    - {case_id: r150_full, role: train, charge_radius_m: 0.150, cache: outputs/fullframes/cache/r150_full.npz, synthetic: false}
+    - {case_id: r200_full, role: train, charge_radius_m: 0.200, cache: outputs/fullframes/cache/r200_full.npz, synthetic: false}
+    - {case_id: r250_full, role: train, charge_radius_m: 0.250, cache: outputs/fullframes/cache/r250_full.npz, synthetic: false}
+    - {case_id: r300_full, role: train, charge_radius_m: 0.300, cache: outputs/fullframes/cache/r300_full.npz, synthetic: false}
+    - {case_id: r350_full, role: train, charge_radius_m: 0.350, cache: outputs/fullframes/cache/r350_full.npz, synthetic: false}
+    - {case_id: r400_full, role: train, charge_radius_m: 0.400, cache: outputs/fullframes/cache/r400_full.npz, synthetic: false}
+    - {case_id: r450_full, role: train, charge_radius_m: 0.450, cache: outputs/fullframes/cache/r450_full.npz, synthetic: false}
+    - {case_id: r500_full, role: train, charge_radius_m: 0.500, cache: outputs/fullframes/cache/r500_full.npz, synthetic: false}
+
+  validation:
+    holdout_fraction: 0.0
+    data_points: 256
+    contact_points: 256
