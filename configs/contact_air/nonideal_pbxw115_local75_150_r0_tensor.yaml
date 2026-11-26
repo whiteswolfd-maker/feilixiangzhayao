@@ -1,0 +1,21 @@
+# Tensor-product scale basis on the local R75/R150 bracket.
+#
+# Same cases, seed, loss and warm start as
+# nonideal_pbxw115_local75_150_r0.yaml.  The only change is
+# scale_basis: tensor, i.e. the contact log-ratio is
+#
+#   raw(x, q) = A(x) + q B(x),   q = R0 (metres),
+#
+# with A and B expanded in the same Chebyshev(x) basis.  The scale difference
+# then varies with x, which the additive single-R0-column model cannot
+# represent.  R75/R150 make A and B identifiable; R100 (0.10 m) is a
+# pointwise interpolation between them and is never used for training or
+# selection.
+inherits: nonideal_pbxw115_local75_150_r0.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_local75_150_r0_tensor
+
+  networks:
+    contact:
+      scale_basis: tensor

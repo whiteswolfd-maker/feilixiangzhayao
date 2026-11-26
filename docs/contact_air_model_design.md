@@ -588,13 +588,39 @@ lambda_pde  = 1 - lambda_data
 ### 7.4 优化器和隔离
 
 - 两个独立 Adam：`opt_contact`、`opt_air`，默认 `lr=1e-4`；
+  `training.contact_learning_rate` 可只给 ContactNet 一个不同的初始值；
 - 每个 stage 只更新目标网络；
 - 反向传播后检查非目标网络没有梯度、参数没有移动；
 - 可选全局梯度裁剪；
 -  checkpoint 保存网络、优化器、RNG、history、validation batch 和 case
   signature；
--  resume 时检查 case signature、数据 split、采样数和损失约定；不匹配直接
-  拒绝。
+-  resume 时检查 case signature、数据 split、采样数、损失约定、训练模式和
+  `contact_inner_steps`；不匹配直接拒绝。
+
+### 7.5 joint 模式与 ContactNet 内步
+
+当前非理想 PBXW-115 配置使用显式的 `training_mode: joint`。它把一个 loop
+写成一次 shared backward：
+
+```text
+flow  : PDE + interface + RH + lambda_data * air_data   (ContactNet 几何 detached)
+contact: contact_data_weight * contact_data             (只含 ContactNet 梯度)
+```
+
+flow 项里 `R_c`/`R_c_dot` 是 detach 的，所以 ContactNet 在 joint 模式下只受
+接触区间标签监督；AirNet 侧的损失变化不会改变接触网络。接触面因此是一个
+独立的区间回归，其收敛速度只由 ContactNet 的 Adam 步数决定。
+
+`training.contact_inner_steps: N`（默认 1）在每个 loop 的 shared backward 之后
+再做 N-1 次 ContactNet-only 更新：复用同一批 `t_contact`/`[low,up]` 标签，
+不重新采样、不消耗训练随机数、不评估或更新 AirNet，并逐步执行与正式接触阶段
+相同的梯度隔离和参数未移动检查。`N=1` 保持历史行为。该参数只改变 ContactNet
+的优化预算，不改变损失、采样、数据或物理。
+
+实测（R50 PBXW-115）：`N=1` 跑 6600 loop 的接触 RMSE 为 1.70 cell，且 loop
+6600 时仍在下降；同一损失/架构的独立接触子问题约 2.6 万步可到 0.06–0.13 cell。
+`N=4` + `contact_learning_rate=2e-4` 用同样的 6600 loop 给 ContactNet 26,400
+步，训练集接触误差大幅下降，同时 AirNet 的 `zeta` 映射更准，空气损失也下降。
 
 ---
 
@@ -772,3 +798,24 @@ ContactNet 的 MLP 只看到 `(x_t,R0)`；`R_s`、`D_s` 只用于输出乘法，
 1. 接触面数据只有 0/1 单元宽；
 2. 共同 `theta` 的相似性只是近似；
 3. ContactNet 对 `(theta,R0)` 的拟合和它与物理项的耦合仍是开放问题。
+
+### 7.6 gauge-free separation-ratio 形式（实验）
+
+单半径训练下，`raw R0` 输入列与 bias 共线，其 R0 斜率不可识别；R100 的接触
+定位和空气场都会随这个 gauge 摆动。可选的 gauge-free 形式为
+
+```text
+R_c = R_sep * exp(raw)
+raw = Chebyshev_30( 2 * log(R_s/R0)/log(shock_progress_max) - 1 )
+```
+
+- `time_features: shock_progress`：输入只用无量纲激波进度
+  `log(R_s/R0)/log(shock_progress_max)`，`shock_progress_max` 默认 30.0 是固定
+  数值尺度；没有自由 R0 列。
+- `R_c_dot = R_c * raw_t`，`raw_t` 通过
+  `d raw/d log(R_s/R0) * D_s/R_s` 的链式法则得到；`R_c` 必须保持在识别激波内，
+  违反即硬失败。
+- `training.contact_warm_start: interval_lower` 在 loop 1 前用区间**下界**
+  （标签，不是中点）对多项式 skip 做一次 ridge 最小二乘，并把 MLP 输出头置零；
+  随后仍是普通区间 hinge，不消耗随机数。
+- 该坐标是 R50/R100 的经验塌缩；在 R75/R150 上验证前只能作为实验/诊断。

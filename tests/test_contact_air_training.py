@@ -623,3 +623,191 @@ def test_data_only_joint_loop_keeps_data_and_contact_but_no_physics_parts(tmp_pa
     assert "air.right" not in record["counts"]
     assert any(not torch.equal(p, q) for p, q in zip(contact_before, trainer.contact_net.parameters()))
     assert any(not torch.equal(p, q) for p, q in zip(air_before, trainer.air_net.parameters()))
+
+
+def _inner_trainer(tmp_path, *, mode: str, inner_steps: int, lr: float | None = None):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+    config = TrainConfig(
+        n_pde=8, n_ic=4, n_right=4, n_data=8, n_contact=6,
+        loops=1, learning_rate=1.0e-3, log_every=0, checkpoint_every=0,
+        validate_every=0, seed=11, validation_holdout_fraction=0.0,
+        validation_data_points=0, validation_contact_points=0,
+        training_mode=mode, contact_inner_steps=inner_steps,
+        contact_learning_rate=lr,
+    )
+    return AlternatingTrainer(
+        cases=[case],
+        contact_net=ContactNet(width=8, depth=1),
+        air_net=AirNet(width=8, depth=1),
+        config=config,
+        output_dir=tmp_path,
+    )
+
+
+@pytest.mark.parametrize("mode", ["alternating", "joint"])
+def test_contact_inner_steps_run_extra_contactnet_only_updates(tmp_path, mode):
+    trainer = _inner_trainer(tmp_path, mode=mode, inner_steps=3)
+    counts = {"contact": 0, "air": 0}
+    original_contact = trainer.opt_contact.step
+    original_air = trainer.opt_air.step
+
+    def contact_step(*args, **kwargs):
+        counts["contact"] += 1
+        return original_contact(*args, **kwargs)
+
+    def air_step(*args, **kwargs):
+        counts["air"] += 1
+        return original_air(*args, **kwargs)
+
+    trainer.opt_contact.step = contact_step
+    trainer.opt_air.step = air_step
+    record = trainer.step()
+    assert counts == {"contact": 3, "air": 1}
+    assert record["contact_inner_steps"] == 3
+    assert record["counts"]["contact.contact_data"] > 0
+
+
+def test_contact_learning_rate_config_only_changes_contact_optimizer(tmp_path):
+    trainer = _inner_trainer(tmp_path, mode="joint", inner_steps=1, lr=3.0e-4)
+    assert trainer.effective_learning_rates() == {
+        "contact": pytest.approx(3.0e-4), "air": pytest.approx(1.0e-3),
+    }
+
+
+def test_resume_rejects_a_changed_contact_inner_step_budget(tmp_path):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+
+    def build(inner_steps: int):
+        config = TrainConfig(
+            n_pde=0, n_ic=4, n_right=0, n_data=4, n_contact=4,
+            loops=0, learning_rate=1.0e-3, log_every=0, checkpoint_every=0,
+            validate_every=0, seed=11, validation_holdout_fraction=0.0,
+            validation_data_points=0, validation_contact_points=0,
+            training_mode="joint", physics_terms="data_only",
+            contact_inner_steps=inner_steps,
+        )
+        return AlternatingTrainer(
+            cases=[case],
+            contact_net=ContactNet(width=8, depth=1),
+            air_net=AirNet(width=8, depth=1),
+            config=config, output_dir=tmp_path,
+        )
+
+    path = build(1).save(tmp_path / "inner.pt")
+    with pytest.raises(TrainingError, match="contact_inner_steps"):
+        build(2).load(path)
+
+
+def test_version6_checkpoint_is_readable_with_the_historical_budget(tmp_path):
+    case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+    config = TrainConfig(
+        n_pde=0, n_ic=4, n_right=0, n_data=4, n_contact=4,
+        loops=0, learning_rate=1.0e-3, log_every=0, checkpoint_every=0,
+        validate_every=0, seed=11, validation_holdout_fraction=0.0,
+        validation_data_points=0, validation_contact_points=0,
+        training_mode="joint", physics_terms="data_only",
+    )
+
+    def build():
+        return AlternatingTrainer(
+            cases=[case],
+            contact_net=ContactNet(width=8, depth=1),
+            air_net=AirNet(width=8, depth=1),
+            config=config, output_dir=tmp_path,
+        )
+
+    path = build().save(tmp_path / "v7.pt")
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["version"] = 6
+    payload["config"].pop("contact_inner_steps", None)
+    payload["config"].pop("contact_learning_rate", None)
+    legacy = tmp_path / "v6.pt"
+    torch.save(payload, legacy)
+    info = build().load(legacy)
+    assert info["loop"] == 0
+
+
+def test_describe_match_ignores_descriptive_only_keys_but_keeps_behavior(tmp_path):
+    from spherical_blast_pinn.contact_air.trainer import describe_matches
+
+    trainer = _trainer(tmp_path)
+    current = trainer.contact_net.describe()
+    assert current["r0_geometry_role"]  # a descriptive-only entry
+    saved = {
+        key: value for key, value in current.items()
+        if key not in ("r0_geometry_role", "include_r0_feature", "r0_input_mode")
+    }
+    assert describe_matches(saved, current)
+    changed = dict(current)
+    changed["include_r0_feature"] = False
+    assert not describe_matches(saved, changed)
+
+
+def test_contact_inner_steps_do_not_consume_training_randomness(tmp_path):
+    def build(inner_steps: int):
+        case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+        config = TrainConfig(
+            n_pde=8, n_ic=4, n_right=4, n_data=8, n_contact=6,
+            loops=1, learning_rate=1.0e-3, log_every=0, checkpoint_every=0,
+            validate_every=0, seed=11, validation_holdout_fraction=0.0,
+            validation_data_points=0, validation_contact_points=0,
+            training_mode="joint", contact_inner_steps=inner_steps,
+        )
+        return AlternatingTrainer(
+            cases=[case],
+            contact_net=ContactNet(width=8, depth=1),
+            air_net=AirNet(width=8, depth=1),
+            config=config,
+            output_dir=tmp_path / f"inner{inner_steps}",
+        )
+
+    torch.manual_seed(7)
+    one = build(1)
+    torch.manual_seed(7)
+    four = build(4)
+    one.step()
+    four.step()
+    assert torch.equal(one.generator.get_state(), four.generator.get_state())
+
+
+def test_contact_inner_steps_leave_airnet_bit_identical(tmp_path):
+    def build(inner_steps: int):
+        case = synthetic_case_for(0.05, case_id="r050", n_frames=11, n_radial=1600)
+        config = TrainConfig(
+            n_pde=8, n_ic=4, n_right=4, n_data=8, n_contact=6,
+            loops=1, learning_rate=1.0e-3, log_every=0, checkpoint_every=0,
+            validate_every=0, seed=11, validation_holdout_fraction=0.0,
+            validation_data_points=0, validation_contact_points=0,
+            training_mode="joint", contact_inner_steps=inner_steps,
+        )
+        return AlternatingTrainer(
+            cases=[case],
+            contact_net=ContactNet(width=8, depth=1),
+            air_net=AirNet(width=8, depth=1),
+            config=config,
+            output_dir=tmp_path / f"air{inner_steps}",
+        )
+
+    torch.manual_seed(7)
+    one = build(1)
+    torch.manual_seed(7)
+    four = build(4)
+    one.step()
+    four.step()
+    for left, right in zip(one.air_net.parameters(), four.air_net.parameters()):
+        assert torch.equal(left, right)
+
+
+def test_failed_checkpoint_save_keeps_the_previous_file(tmp_path, monkeypatch):
+    trainer = _inner_trainer(tmp_path, mode="joint", inner_steps=1)
+    path = trainer.save(tmp_path / "checkpoint.pt")
+    original = path.read_bytes()
+
+    def fail_save(payload, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(torch, "save", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        trainer.save(path)
+    assert path.read_bytes() == original
+    assert list(tmp_path.glob("checkpoint.pt.*.tmp")) == []

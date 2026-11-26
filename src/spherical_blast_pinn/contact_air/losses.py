@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 import torch
 
 from .data import CaseData
-from .mapping import MappedGeometry, Residuals, assemble_residuals
+from .mapping import MappedGeometry, assemble_residuals
 from .models import AirFields, AirNet, ContactFields, Scales, TimeInput
 from .sampling import CaseBatch
 
@@ -282,6 +282,42 @@ def finite_mach_rh_state(
     return {"mach": mach, "density": rho_rh, "velocity": u_rh, "pressure": p_rh}
 
 
+def inverse_shock_speed(
+    density: torch.Tensor,
+    pressure: torch.Tensor,
+    *,
+    gamma: float,
+    ambient_density: float,
+    ambient_pressure: float,
+) -> dict[str, torch.Tensor]:
+    """Infer the shock speed from a post-shock state using the ideal-gas RH.
+
+    The density and pressure inversions are evaluated separately; their
+    disagreement is a physical-consistency diagnostic, not a hidden average.
+    A state with ``D_s <= c_inf`` is penalized by the caller, not clamped into
+    a fake admissible shock.
+    """
+    g = float(gamma)
+    rho_ratio = density / float(ambient_density)
+    p_ratio = pressure / float(ambient_pressure)
+    # rho2/rho1 = (g+1) M^2 / ((g-1) M^2 + 2)
+    m2_rho = 2.0 * rho_ratio / torch.clamp(
+        (g + 1.0) - (g - 1.0) * rho_ratio, min=1.0e-8
+    )
+    # p2/p1 = (2 g M^2 - (g-1)) / (g+1)
+    m2_p = ((g + 1.0) * p_ratio + (g - 1.0)) / (2.0 * g)
+    c_inf = math.sqrt(g * float(ambient_pressure) / float(ambient_density))
+    return {
+        "density_mach2": torch.clamp(m2_rho, min=0.0),
+        "pressure_mach2": torch.clamp(m2_p, min=0.0),
+        "density_speed": c_inf * torch.sqrt(torch.clamp(m2_rho, min=0.0)),
+        "pressure_speed": c_inf * torch.sqrt(torch.clamp(m2_p, min=0.0)),
+        "density_ratio": rho_ratio,
+        "pressure_ratio": p_ratio,
+        "c_inf": torch.as_tensor(c_inf, dtype=density.dtype, device=density.device),
+    }
+
+
 def right_loss(
     *,
     net: AirNet,
@@ -290,10 +326,19 @@ def right_loss(
     scales: Scales,
     functional: bool = False,
     pressure_loss: str = "linear",
+    consistency_weight: float = 0.0,
 ) -> TermResult:
-    """Finite-Mach RH post-shock state at the inner side of ``zeta=1``."""
+    """Finite-Mach RH post-shock state at the inner side of ``zeta=1``.
+
+    ``consistency_weight > 0`` adds the inverse-RH consistency term: the
+    post-shock state predicted by AirNet must imply the same shock speed as
+    the prescribed boundary.  With the default zero the historical loss is
+    unchanged; the diagnostic parts are still reported.
+    """
     if pressure_loss not in ("linear", "log"):
         raise LossError(f"unknown right pressure_loss {pressure_loss!r}")
+    if not math.isfinite(float(consistency_weight)) or float(consistency_weight) < 0.0:
+        raise LossError("consistency_weight must be finite and non-negative")
     t = batch.t_right
     if t.numel() == 0:
         return TermResult(total=_zero(batch.t_ic), counts={"right": 0})
@@ -315,17 +360,37 @@ def right_loss(
         if pressure_loss == "log"
         else _mse(fields.pressure - state["pressure"], case.p_scale)
     )
-    term = (
+    forward_term = (
         _mse(fields.density - state["density"], case.rho_scale)
         + _mse(fields.velocity - state["velocity"], case.u_scale)
         + pressure_term
     )
+    inverse = inverse_shock_speed(
+        fields.density, fields.pressure,
+        gamma=case.gamma_air,
+        ambient_density=case.ambient_density,
+        ambient_pressure=case.ambient_pressure,
+    )
+    safe_speed = torch.clamp(speed, min=1.0e-30)
+    inv_rho = ((inverse["density_speed"] - speed) / safe_speed) ** 2
+    inv_p = ((inverse["pressure_speed"] - speed) / safe_speed) ** 2
+    inv_term = inv_rho.mean() + inv_p.mean()
+    c_inf = inverse["c_inf"]
+    entropy_term = (
+        torch.relu(1.0 - inverse["density_speed"] / c_inf) ** 2
+        + torch.relu(1.0 - inverse["pressure_speed"] / c_inf) ** 2
+        + torch.relu(1.0 - inverse["pressure_ratio"]) ** 2
+    ).mean()
+    term = forward_term + float(consistency_weight) * (inv_term + entropy_term)
     return TermResult(
         total=term, counts={"right": int(t.numel())},
         parts={
-            "right": float(term.detach()),
+            "right": float(forward_term.detach()),
             "right_mach_min": float(state["mach"].detach().min()),
             "right_mach_max": float(state["mach"].detach().max()),
+            "right_inverse_rho_rel": float(inv_rho.mean().detach()),
+            "right_inverse_p_rel": float(inv_p.mean().detach()),
+            "right_entropy": float(entropy_term.detach()),
         },
     )
 

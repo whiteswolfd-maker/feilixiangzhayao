@@ -30,7 +30,6 @@ if str(_SCRIPTS) not in sys.path:
 
 from summarize_contact_training_diagnostics import (  # noqa: E402
     _finite,
-    _majority,
     _require_type,
 )
 

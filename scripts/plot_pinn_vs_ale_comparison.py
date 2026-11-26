@@ -25,7 +25,7 @@ from plot_blast_comparison import (  # noqa: E402
 
 def pred_curve(path: Path, w_tnt: float) -> tuple[np.ndarray, np.ndarray]:
     with np.load(path) as d:
-        times = np.asarray(d["times"], dtype=float)
+        np.asarray(d["times"], dtype=float)
         pressure = np.asarray(d["pressure"], dtype=float)
         shock_r = np.asarray(d["shock_radius"], dtype=float)[:, 0]
         zeta = np.asarray(d["zeta"], dtype=float)

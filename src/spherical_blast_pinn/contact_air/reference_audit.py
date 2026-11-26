@@ -15,8 +15,8 @@ from pathlib import Path
 import numpy as np
 
 from .blast_reference import (
-    HENRYCH_SOURCE, HENRYCH_STATUS, KB_REASON, KB_STATUS,
-    ReferenceRangeError, charge_mass_kg, henrych_reference, scaled_distance,
+    KB_REASON, KB_STATUS,
+    ReferenceRangeError, charge_mass_kg, henrych_reference,
 )
 from .one_d import standard_source_digest
 
@@ -1089,7 +1089,7 @@ def constraint_compatibility(case: dict, root: Path, ambient: dict) -> dict:
     samples = []
     for index in picks:
         frame = frames[index]
-        radius = np.asarray(frame["radius"], float)
+        np.asarray(frame["radius"], float)
         cells = _sample_air_outside(frame, float(up[index]))
         pure = [cell for cell in cells if cell["pure_air"]]
         p_low = jwl_pressure(float(low[index]))

@@ -1,0 +1,16 @@
+# Three-radius raw-R0 arm.
+#
+# Same data, seed, loss, warm start and schedule as
+# nonideal_pbxw115_multi3.yaml; the first layer additionally sees the raw R0
+# in metres.  Training radii are 0.05, 0.075 and 0.15 m, so R100 (0.10 m) is
+# an interpolation between two nearby anchors (0.075 and 0.15), not a
+# two-point extrapolation.  R100 is never used for training or selection.
+inherits: nonideal_pbxw115_multi3.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_multi3_r0
+
+  networks:
+    contact:
+      include_r0_feature: true
+      r0_input: raw

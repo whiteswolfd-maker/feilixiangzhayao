@@ -1,0 +1,7 @@
+# Temporary smoke: enable the inverse-RH consistency term from loop 0.
+inherits: nonideal_pbxw115_shockmodule.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_shockmodule_consistency_smoke
+  training:
+    shock_consistency_start_loop: 0

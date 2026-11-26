@@ -51,8 +51,6 @@ from spherical_blast_pinn.contact_air.losses import (  # noqa: E402
 from spherical_blast_pinn.contact_air.mapping import build_geometry  # noqa: E402
 from spherical_blast_pinn.contact_air.models import (  # noqa: E402
     air_fields_with_derivatives,
-    closure_from_precursor,
-    scales_from_precursor,
 )
 from spherical_blast_pinn.contact_air.sampling import (  # noqa: E402
     sample_case_batch,

@@ -20,7 +20,6 @@ is written and no training loop is started.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import sys

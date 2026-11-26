@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover
 
 from scipy.interpolate import RegularGridInterpolator
 
-from ..config import Config, load_config
+from ..config import Config, ConfigError, load_config
 from .data import (
     CaseData,
     CaseDataError,
@@ -60,7 +60,7 @@ from .data import (
     synthetic_case,
 )
 from .geometry import GeometryError
-from .losses import LossError, data_coordinates, masked_rmse
+from .losses import LossError
 from .models import AirNet, ContactNet, ModelError
 from .one_d import (
     OneDDataError,
@@ -389,6 +389,9 @@ def _networks(section: Mapping[str, Any]):
     contact_output = str(net_section.get("contact_output", "sigmoid_rs"))
     contact_time_features = str(contact_section.get("time_features", "linear"))
     contact_chebyshev_degree = int(contact_section.get("chebyshev_degree", 0))
+    contact_shock_progress_max = float(
+        contact_section.get("shock_progress_max", 30.0)
+    )
     contact = ContactNet(
         width=int(contact_section.get("width", 50)),
         depth=int(contact_section.get("depth", 5)),
@@ -403,6 +406,8 @@ def _networks(section: Mapping[str, Any]):
         include_r0_feature=bool(
             contact_section.get("include_r0_feature", True)
         ),
+        scale_basis=str(contact_section.get("scale_basis", "linear")),
+        shock_progress_max=contact_shock_progress_max,
     )
     air = AirNet(
         width=int(air_section.get("width", 32)),
@@ -463,12 +468,25 @@ def _train_config(
         "contact_point_scale": str(
             training.get("contact_point_scale", "separation_radius")
         ),
+        "contact_inner_steps": int(training.get("contact_inner_steps", 1)),
+        "contact_learning_rate": (
+            None
+            if training.get("contact_learning_rate") is None
+            else float(training["contact_learning_rate"])
+        ),
+        "contact_warm_start": str(training.get("contact_warm_start", "none")),
         "training_mode": str(training.get("training_mode", "alternating")),
         "pressure_data_loss": str(
             training.get("pressure_data_loss", "linear")
         ),
         "pressure_boundary_loss": str(
             training.get("pressure_boundary_loss", "linear")
+        ),
+        "shock_consistency_weight": float(
+            training.get("shock_consistency_weight", 0.0)
+        ),
+        "shock_consistency_start_loop": int(
+            training.get("shock_consistency_start_loop", 0)
         ),
         "physics_terms": str(training.get("physics_terms", "full")),
     }
@@ -715,7 +733,12 @@ def command_train(args) -> int:
     effective = trainer.effective_learning_rates()
     _write_json(output_dir / "run_metadata.json", {
         "config": str(args.config),
+        # Hash the entry file for provenance, but also record the fully merged
+        # configuration: ``inherits`` means the entry file alone does not pin
+        # the experiment (a parent edit changes behaviour with the same hash).
         "config_sha256": _file_sha256(args.config),
+        "merged_config_sha256": config.sha256(),
+        "merged_config": config.to_dict(),
         "resume": str(args.resume) if args.resume else None,
         "resume_sha256": _file_sha256(args.resume) if args.resume else None,
         "original_config_learning_rate": float(train_config.learning_rate),
@@ -738,8 +761,25 @@ def command_train(args) -> int:
         ),
         "contact_target": str(train_config.contact_target),
         "contact_point_scale": str(train_config.contact_point_scale),
+        "contact_inner_steps": int(train_config.contact_inner_steps),
+        "contact_learning_rate_config": (
+            None if train_config.contact_learning_rate is None
+            else float(train_config.contact_learning_rate)
+        ),
+        "contact_warm_start": str(train_config.contact_warm_start),
+        "shock_progress_max": float(
+            section.get("networks", {}).get("contact", {}).get(
+                "shock_progress_max", 30.0
+            )
+        ),
         "training_mode": str(train_config.training_mode),
         "physics_terms": str(train_config.physics_terms),
+        "shock_consistency_weight": float(
+            train_config.shock_consistency_weight
+        ),
+        "shock_consistency_start_loop": int(
+            train_config.shock_consistency_start_loop
+        ),
         "phase_weighting": "uniform",
         "n_schedule": int(train_config.n_schedule),
         "seed": int(train_config.seed),
@@ -794,11 +834,13 @@ def _load_checkpoint(path: Path, contact: ContactNet, air: AirNet) -> dict[str, 
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
         raise CommandError(f"{path}: not a contact-air checkpoint")
-    if payload.get("version") != 6:
+    if payload.get("version") not in (6, 7):
         raise CommandError(
-            f"{path}: checkpoint version {payload.get('version')!r} is not supported; "
-            "retrain: version 6 records the product_model (JWL isentropic or "
-            "Miller afterburn) closure"
+            f"{path}: checkpoint version {payload.get('version')!r} is not "
+            "supported; retrain: version 6 records the product_model (JWL "
+            "isentropic or Miller afterburn) closure and version 7 adds the "
+            "ContactNet inner-step training contract (the network payload is "
+            "unchanged, so both are readable for prediction)"
         )
     _check_checkpoint_state(contact, payload["contact_net"], "contact_net", Path(path))
     _check_checkpoint_state(air, payload["air_net"], "air_net", Path(path))
@@ -991,18 +1033,61 @@ def command_evaluate(args) -> int:
     )
     contact_metrics: dict[str, Any] = {"n_contact_frames": int(valid_contact.sum())}
     if np.any(valid_contact):
-        rc_contact = np.interp(case.contact.times[valid_contact], times, rc)
-        below = np.maximum(case.contact.low[valid_contact] - rc_contact, 0.0)
-        above = np.maximum(rc_contact - case.contact.up[valid_contact], 0.0)
-        contact_metrics["mean_violation_over_Rsep"] = float(
-            np.mean((below + above) / case.length_scale)
+        contact_times = case.contact.times[valid_contact]
+        low = case.contact.low[valid_contact]
+        up = case.contact.up[valid_contact]
+        rc_contact = np.interp(contact_times, times, rc)
+        below = np.maximum(low - rc_contact, 0.0)
+        above = np.maximum(rc_contact - up, 0.0)
+        distance = below + above
+        widths = up - low
+        positive = widths > 0.0
+        cell_width = (
+            float(np.median(widths[positive])) if np.any(positive)
+            else float(case.charge_radius_m) / 500.0
         )
-        contact_metrics["covered_frames"] = int(np.count_nonzero(
-            (below == 0.0) & (above == 0.0)
-        ))
-        contact_metrics["coverage"] = float(
-            contact_metrics["covered_frames"] / valid_contact.sum()
-        )
+        covered = (below == 0.0) & (above == 0.0)
+        contact_metrics.update({
+            "mean_violation_over_Rsep": float(np.mean(distance / case.length_scale)),
+            "covered_frames": int(np.count_nonzero(covered)),
+            "coverage": float(np.count_nonzero(covered) / valid_contact.sum()),
+            # The optimizer's own units: one contact cell is R0/500, and the
+            # zero/one-cell interval width is what the label resolution allows.
+            "contact_cell_width_m": cell_width,
+            "mean_violation_cells": float(np.mean(distance / cell_width)),
+            "rmse_violation_cells": float(
+                np.sqrt(np.mean((distance / cell_width) ** 2))
+            ),
+            "max_violation_cells": float(np.max(distance / cell_width)),
+            # Diagnostic only: the interval centre is never a label or a
+            # network geometry.  This field measures the signed model offset.
+            "signed_offset_cells": float(
+                np.mean((rc_contact - 0.5 * (low + up)) / cell_width)
+            ),
+            "zero_width_frames": int(np.count_nonzero(~positive)),
+            "positive_width_frames": int(np.count_nonzero(positive)),
+            "coverage_positive_width": (
+                float(np.mean(covered[positive])) if np.any(positive) else None
+            ),
+            "prediction_time_step_s": (
+                float(np.median(np.diff(times))) if times.size > 1 else None
+            ),
+            "contact_time_step_s": (
+                float(np.median(np.diff(contact_times)))
+                if contact_times.size > 1 else None
+            ),
+            "time_grid_resolution": (
+                "adequate"
+                if (
+                    times.size > 1 and contact_times.size > 1
+                    and np.median(np.diff(times))
+                    <= 1.000001 * np.median(np.diff(contact_times))
+                )
+                else "coarse: contact_radius is linearly interpolated, so the "
+                     "contact metric is optimistic/aliased; use --n-times >= "
+                     "the number of contact frames"
+            ),
+        })
     report = {
         "case_id": case.case_id,
         "synthetic": bool(case.source.get("synthetic", False)),
@@ -1073,7 +1158,15 @@ def build_parser() -> argparse.ArgumentParser:
     pred.add_argument("--checkpoint", required=True)
     pred.add_argument("--output", required=True)
     pred.add_argument("--case", required=True)
-    pred.add_argument("--n-times", type=int, default=64)
+    pred.add_argument(
+        "--n-times", type=int, default=1024,
+        help=(
+            "uniform prediction time nodes.  Keep this at or above the number "
+            "of contact frames: evaluate interpolates contact_radius from this "
+            "grid, and a coarser grid aliases the contact metric (the previous "
+            "default of 64 could add several cells of interpolation error)"
+        ),
+    )
     pred.add_argument("--n-zeta", type=int, default=64)
     ev = sub.add_parser("evaluate")
     ev.add_argument("--config", required=True)
@@ -1098,8 +1191,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return command_evaluate(args)
         raise CommandError(f"unknown command {args.command!r}")
     except (
-        CommandError, CaseDataError, PrecursorError, TrainingError, LossError,
-        SamplingError, GeometryError, OneDDataError, ModelError, ValueError,
+        CommandError, ConfigError, CaseDataError, PrecursorError, TrainingError,
+        LossError, SamplingError, GeometryError, OneDDataError, ModelError,
+        ValueError,
     ) as exc:
         print(f"\n** {exc} **\n", file=sys.stderr)
         return 6

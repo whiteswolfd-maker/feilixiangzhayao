@@ -7,7 +7,6 @@ and their derivatives as fixed values.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
@@ -107,7 +106,7 @@ def assemble_residuals(
     total_energy = p / gamma_minus_one + 0.5 * rho * u * u
     E_t = p_t / gamma_minus_one + 0.5 * (rho_t * u * u + 2.0 * rho * u * u_t)
     E_z = p_z / gamma_minus_one + 0.5 * (rho_z * u * u + 2.0 * rho * u * u_z)
-    flux = u * (gamma * p / gamma_minus_one + 0.5 * rho * u * u)
+    u * (gamma * p / gamma_minus_one + 0.5 * rho * u * u)
     flux_z = u_z * (gamma * p / gamma_minus_one + 0.5 * rho * u * u) + u * (
         gamma * p_z / gamma_minus_one + 0.5 * (rho_z * u * u + 2.0 * rho * u * u_z)
     )
@@ -143,8 +142,8 @@ def physical_residuals(
     g1 = torch.clamp(gamma - 1.0, min=1.0e-12)
     E = p / g1 + 0.5 * rho * u * u
     E_t = p_t / g1 + 0.5 * (rho_t * u * u + 2.0 * rho * u * u_t)
-    E_r = p_r / g1 + 0.5 * (rho_r * u * u + 2.0 * rho * u * u_r)
-    flux = u * (gamma * p / g1 + 0.5 * rho * u * u)
+    p_r / g1 + 0.5 * (rho_r * u * u + 2.0 * rho * u * u_r)
+    u * (gamma * p / g1 + 0.5 * rho * u * u)
     flux_r = u_r * (gamma * p / g1 + 0.5 * rho * u * u) + u * (
         gamma * p_r / g1 + 0.5 * (rho_r * u * u + 2.0 * rho * u * u_r)
     )

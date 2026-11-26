@@ -1,0 +1,42 @@
+# Experimental gauge-free cross-radius contact parameterization.
+#
+#   R_c = R_sep * exp(raw)
+#   raw = Chebyshev_30( 2 * log(R_s/R0)/log(30) - 1 )
+#
+# R_sep and R0 are per-case known (precursor / charge), and the shock radius
+# R_s(t) is measured data at prediction time.  There is NO free raw-R0 MLP
+# column, so the single-radius gauge that makes the standard raw-R0 result
+# arbitrary (see docs/nonideal_replacement_plan.md section 6) does not exist.
+#
+# Why this coordinate: at matched log(R_s/R0), the measured R_c/R_sep curves of
+# R50 and R100 collapse to ~9 R100 cells RMSE (and a degree-25/30 least-squares
+# fit of the R50 labels transfers at ~7 cells); the standard
+# (R_c-R0)/(R_s-R0) coordinate does not collapse (~28 cells).  This was found
+# in a coordinate search that used R100 diagnostics, so it is a two-point
+# empirical collapse, NOT a validated cross-radius law.  Validate on R75/R150
+# before using it for a paper claim; otherwise report it as a diagnostic next
+# to the gauge-zero baseline.
+#
+# The warm start fits the polynomial skip to the interval LOWER bound (a
+# label; the midpoint is never used), zeroes the MLP output head, and then the
+# ordinary interval hinge training continues.  It consumes no random numbers.
+inherits: nonideal_pbxw115_contactinner.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_sepcoord
+
+  networks:
+    # Top-level networks.contact_output (not networks.contact).
+    contact_output: separation_ratio
+    contact:
+      time_features: shock_progress
+      chebyshev_degree: 30
+      include_r0_feature: false
+      shock_progress_max: 30.0
+
+  training:
+    contact_warm_start: interval_lower
+    # The warm start already puts the polynomial at the fit; extra inner steps
+    # are unnecessary and the AirNet still gets its full 6600 loops.
+    contact_inner_steps: 1
+    contact_learning_rate: 2.0e-4

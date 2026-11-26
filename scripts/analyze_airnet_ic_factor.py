@@ -469,7 +469,7 @@ def main(argv=None) -> int:
 
     trainer, _ = diag._build_trainer(CONFIG)
     all_cases = list(trainer.cases) + list(trainer.validation_cases)
-    train_cases = list(trainer.cases)
+    list(trainer.cases)
     actual_r0 = [float(case.charge_radius_m) for case in all_cases]
 
     # Fixed official-sampler batches.  They are generated before any checkpoint

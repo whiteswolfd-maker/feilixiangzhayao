@@ -6,14 +6,11 @@ import pytest
 import torch
 
 from spherical_blast_pinn.contact_air.data import (
-    CaseDataError,
-    ContactLabelConfig,
     load_case,
     load_prediction_case,
     save_case,
 )
 from spherical_blast_pinn.contact_air.testing import synthetic_case_for
-from spherical_blast_pinn.contact_air.geometry import ContactIntervalTable
 from spherical_blast_pinn.contact_air.losses import (
     LossError,
     contact_data_loss,

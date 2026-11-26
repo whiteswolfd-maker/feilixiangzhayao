@@ -1,0 +1,25 @@
+# Multi-radius A/B base: train on R50 + R150, keep R100 zero-shot.
+#
+# R150 is a real LS-DYNA ALE1D PBXW-115 run derived by similarity scaling from
+# the production R50 deck; the scaled deck was reproduced independently from
+# the production R100 deck (node coordinates max |dx| = 0) and the *MAT/*EOS
+# block is byte-identical.  See the provenance header in
+# G:/50-500/nonideal/150/R150_pbxw115_prod/R150.k.
+#
+# This base config keeps the gauge-free separation-ratio ContactNet (no R0
+# feature).  The sibling nonideal_pbxw115_multi_r0.yaml flips only
+# include_r0_feature so the two runs are a clean A/B on the same data, seed,
+# loss and schedule.  With two training radii the raw-R0 column is
+# identifiable; with one radius it is a gauge and this comparison is invalid.
+inherits: nonideal_pbxw115_sepcoord.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_multi
+
+  cases:
+    - {case_id: r50_pbxw115_q0p1, role: train, charge_radius_m: 0.050,
+       cache: outputs/nonideal/cache/r50_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r150_pbxw115_q0p1, role: train, charge_radius_m: 0.150,
+       cache: outputs/nonideal/cache/r150_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: test, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1.npz, synthetic: false}

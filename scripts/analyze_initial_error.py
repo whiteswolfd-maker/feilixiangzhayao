@@ -160,7 +160,6 @@ def _window_case(trainer, case, lo_fraction, hi_fraction, max_rows=None):
         }
     index = np.flatnonzero(selected)
     total = int(index.size)
-    frame_used = None
     if max_rows is not None and total > int(max_rows):
         # Frame-balanced subsample: actual frames and actual rows only.  This
         # avoids letting frames with many rows dominate a late-time window.
@@ -177,7 +176,7 @@ def _window_case(trainer, case, lo_fraction, hi_fraction, max_rows=None):
                 rows = rows[np.linspace(0, rows.size - 1, 100).astype(np.int64)]
             kept.append(rows)
         index = np.unique(np.concatenate(kept)) if kept else index[:0]
-        frame_used = int(unique_frames.size)
+        int(unique_frames.size)
     prediction = _air_prediction(trainer, case, time[index], radius[index])
     target = {
         "rho": np.asarray(obs.density, dtype=np.float64)[index],

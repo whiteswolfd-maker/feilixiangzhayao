@@ -75,7 +75,7 @@ def _bins(case, prediction, evaluation):
 
 
 def _bin_stats(case, prediction, evaluation, bins) -> dict:
-    obs = bins["obs"]
+    bins["obs"]
     valid_t = bins["valid_t"]
     in_domain = bins["in_domain"]
     t_bin = bins["t_bin"]

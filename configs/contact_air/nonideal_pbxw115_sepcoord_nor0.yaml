@@ -1,0 +1,22 @@
+# Fully gauge-free cross-radius model.
+#
+# The ContactNet already uses the gauge-free separation_ratio + shock_progress
+# form (no free raw-R0 column).  The AirNet has the same single-radius gauge
+# issue: with R0=0.05 only, its raw-R0 first-layer column is collinear with the
+# bias, and the R100 air field changes materially under that gauge
+# (outputs show p RMSE 0.0034 -> 0.0075 for the same R50 fit).  Dropping the
+# raw-R0 AirNet input removes the gauge; the zeta coordinate already carries
+# the per-case geometry (R_c, R_s), and the previous nor0 experiment showed
+# the air field is competitive without it.
+#
+# This run is the honest cross-radius baseline: neither network has an
+# arbitrary R0 slope.  It is still a two-radius experiment; validate the
+# contact coordinate on R75/R150 before a paper claim.
+inherits: nonideal_pbxw115_sepcoord.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_sepcoord_nor0
+
+  networks:
+    air:
+      include_r0: false

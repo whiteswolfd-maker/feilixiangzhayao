@@ -283,7 +283,9 @@ class ContactNet(nn.Module):
                  time_features: str = "linear",
                  chebyshev_degree: int = 0,
                  r0_input_mode: str = "raw",
-                 include_r0_feature: bool = True) -> None:
+                 include_r0_feature: bool = True,
+                 scale_basis: str = "linear",
+                 shock_progress_max: float = 30.0) -> None:
         super().__init__()
         if not math.isfinite(float(time_reference_s)) or float(time_reference_s) <= 0.0:
             raise ModelError("time_reference_s must be finite and positive")
@@ -293,24 +295,29 @@ class ContactNet(nn.Module):
         self.time_input_mode = _validate_time_input_mode(time_input_mode)
         self.similarity_input_divisor = _validate_divisor(similarity_input_divisor)
         if contact_output not in (
-            "sigmoid_rs", "softplus_shift", "softplus_scaled", "bounded_rs"
+            "sigmoid_rs", "softplus_shift", "softplus_scaled", "bounded_rs",
+            "separation_ratio",
         ):
             raise ModelError(
                 "contact_output must be 'sigmoid_rs', 'softplus_shift', "
-                "'softplus_scaled' or 'bounded_rs'"
+                "'softplus_scaled', 'bounded_rs' or 'separation_ratio'"
             )
-        if time_features not in ("linear", "log1p", "sqrt", "chebyshev"):
+        if time_features not in (
+            "linear", "log1p", "sqrt", "chebyshev", "shock_progress"
+        ):
             raise ModelError(
-                "time_features must be 'linear', 'log1p', 'sqrt' or 'chebyshev'"
+                "time_features must be 'linear', 'log1p', 'sqrt', 'chebyshev' "
+                "or 'shock_progress'"
             )
         degree = int(chebyshev_degree)
-        if time_features == "chebyshev" and degree < 1:
+        if time_features in ("chebyshev", "shock_progress") and degree < 1:
             raise ModelError(
-                "chebyshev time features require chebyshev_degree >= 1"
+                "chebyshev/shock_progress features require chebyshev_degree >= 1"
             )
-        if time_features != "chebyshev" and degree != 0:
+        if time_features not in ("chebyshev", "shock_progress") and degree != 0:
             raise ModelError(
-                "chebyshev_degree is only valid with time_features='chebyshev'"
+                "chebyshev_degree is only valid with time_features='chebyshev' "
+                "or 'shock_progress'"
             )
         if r0_input_mode not in ("raw", "separation_radius"):
             raise ModelError(
@@ -318,22 +325,44 @@ class ContactNet(nn.Module):
             )
         if not isinstance(include_r0_feature, bool):
             raise ModelError("include_r0_feature must be a boolean")
+        if scale_basis not in ("linear", "tensor"):
+            raise ModelError("scale_basis must be 'linear' or 'tensor'")
+        if scale_basis == "tensor" and not include_r0_feature:
+            raise ModelError(
+                "scale_basis='tensor' requires include_r0_feature=True"
+            )
+        if scale_basis == "tensor" and time_features not in (
+            "chebyshev", "shock_progress"
+        ):
+            raise ModelError(
+                "scale_basis='tensor' requires a Chebyshev/shock-progress basis"
+            )
+        if not math.isfinite(float(shock_progress_max)) or float(shock_progress_max) <= 1.0:
+            raise ModelError("shock_progress_max must be finite and greater than 1")
         self.contact_output = contact_output
         self.time_features = time_features
         self.chebyshev_degree = degree
         self.r0_input_mode = r0_input_mode
         self.include_r0_feature = include_r0_feature
+        self.scale_basis = scale_basis
+        self.shock_progress_max = float(shock_progress_max)
         # R0 remains the physical lower bound in ``bounded_rs`` even when it is
         # not an MLP feature.  The flag only changes the MLP input width.
-        r0_columns = 1 if include_r0_feature else 0
+        # ``scale_basis='tensor'`` replaces the single raw-R0 column by the
+        # tensor product R0 * T_k(x), so the scale difference may vary with x
+        # instead of being one global coefficient.
+        if include_r0_feature and scale_basis == "tensor":
+            r0_columns = degree
+        else:
+            r0_columns = 1 if include_r0_feature else 0
         if time_features == "linear":
             input_dim = 1 + r0_columns
-        elif time_features == "chebyshev":
+        elif time_features in ("chebyshev", "shock_progress"):
             input_dim = degree + r0_columns
         else:
             input_dim = 2 + r0_columns
         self.net = _mlp(input_dim, width, depth, dtype=dtype, device=device)
-        if time_features == "chebyshev":
+        if time_features in ("chebyshev", "shock_progress"):
             self.poly = nn.Linear(input_dim, 1, dtype=dtype, device=device)
             nn.init.zeros_(self.poly.weight)
             nn.init.zeros_(self.poly.bias)
@@ -376,23 +405,65 @@ class ContactNet(nn.Module):
             "similarity_input_divisor": self.similarity_input_divisor,
         }
 
-    def _features(self, t_scaled: torch.Tensor, r0_in: torch.Tensor) -> torch.Tensor:
-        extra_r0 = [r0_in] if self.include_r0_feature else []
+    def _chebyshev_terms(self, x: torch.Tensor) -> torch.Tensor:
+        terms = [x]
+        previous, current = torch.ones_like(x), x
+        for _ in range(2, self.chebyshev_degree + 1):
+            previous, current = current, 2.0 * x * current - previous
+            terms.append(current)
+        return torch.cat(terms, dim=-1)
+
+    def shock_progress(self, shock_radius: torch.Tensor, r0: torch.Tensor) -> torch.Tensor:
+        """Dimensionless shock progress ``log(R_s/R0)/log(shock_progress_max)``.
+
+        The denominator is a fixed numerical scale (like the similarity input
+        divisor), not a per-case normalisation.  Both the value and its
+        analytic derivative are used by the separation-ratio output.
+        """
+        rs = shock_radius.reshape(-1, 1)
+        radius0 = r0.reshape(-1, 1)
+        if not bool((rs > 0.0).all() and (radius0 > 0.0).all()):
+            raise ModelError("shock progress needs positive R_s and R0")
+        return torch.log(rs / radius0) / math.log(self.shock_progress_max)
+
+    def _scale_features(
+        self, base: torch.Tensor, r0_in: torch.Tensor
+    ) -> torch.Tensor:
+        """Append the scale feature in the configured basis.
+
+        ``linear`` adds one raw-R0 column (the historical behaviour).
+        ``tensor`` adds ``R0 * T_k(x)`` for every Chebyshev term, so the scale
+        dependence can vary with x instead of being a single global
+        coefficient.  With at least two training radii this is identifiable;
+        with one radius it is still a gauge and is not used.
+        """
+        if not self.include_r0_feature:
+            return base
+        if self.scale_basis == "tensor":
+            return torch.cat([base, r0_in * base], dim=-1)
+        return torch.cat([base, r0_in], dim=-1)
+
+    def _features(
+        self, t_scaled: torch.Tensor, r0_in: torch.Tensor,
+        shock_progress: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.time_features == "linear":
-            return torch.cat([t_scaled] + extra_r0, dim=-1)
+            return self._scale_features(t_scaled, r0_in)
         if self.time_features == "chebyshev":
             x = 2.0 * torch.clamp(t_scaled, min=0.0, max=1.0) - 1.0
-            terms = [x]
-            previous, current = torch.ones_like(x), x
-            for _ in range(2, self.chebyshev_degree + 1):
-                previous, current = current, 2.0 * x * current - previous
-                terms.append(current)
-            return torch.cat(terms + extra_r0, dim=-1)
+            return self._scale_features(self._chebyshev_terms(x), r0_in)
+        if self.time_features == "shock_progress":
+            if shock_progress is None:
+                raise ModelError(
+                    "shock_progress features require the shock-progress argument"
+                )
+            x = 2.0 * shock_progress - 1.0
+            return self._scale_features(self._chebyshev_terms(x), r0_in)
         if self.time_features == "log1p":
             extra = torch.log1p(torch.clamp(t_scaled, min=0.0)) / math.log(2.0)
         else:  # sqrt
             extra = torch.sqrt(torch.clamp(t_scaled, min=0.0) + 1.0e-6)
-        return torch.cat([t_scaled, extra] + extra_r0, dim=-1)
+        return self._scale_features(torch.cat([t_scaled, extra], dim=-1), r0_in)
 
     def forward(
         self,
@@ -424,13 +495,32 @@ class ContactNet(nn.Module):
         # autograd graph, so raw_t below is still d(raw)/dt in 1/s and speed
         # stays m/s.
         t_scaled = self.scaled_time(t_leaf, time_input)
-        features = self._features(t_scaled, r0_feature)
+        progress_leaf = None
+        if self.time_features == "shock_progress":
+            # log(R_s/R0) is a function of t only through R_s(t); keep an
+            # explicit leaf so its derivative can be chained analytically with
+            # the supplied shock speed.  The shock radius/speed themselves are
+            # fixed data, not a detached time lookup.
+            progress = self.shock_progress(rs_in, r0_in)
+            progress_leaf = progress.detach().requires_grad_(True)
+        features = self._features(t_scaled, r0_feature, progress_leaf)
         raw = self.net(features)
         if self.poly is not None:
             raw = raw + self.poly(features)
-        raw_t = torch.autograd.grad(
-            raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
-        )[0]
+        if self.time_features == "shock_progress":
+            d_raw_dprogress = torch.autograd.grad(
+                raw.sum(), progress_leaf,
+                create_graph=create_graph, retain_graph=create_graph,
+            )[0]
+            # d/dt log(R_s/R0) = D_s / R_s; the fixed denominator is the same
+            # numerical scale used in ``shock_progress``.
+            raw_t = d_raw_dprogress * ds_in / (
+                rs_in * math.log(self.shock_progress_max)
+            )
+        else:
+            raw_t = torch.autograd.grad(
+                raw.sum(), t_leaf, create_graph=create_graph, retain_graph=create_graph
+            )[0]
         s = torch.sigmoid(raw)
         if self.contact_output == "sigmoid_rs":
             radius = rs_in * s
@@ -449,6 +539,18 @@ class ContactNet(nn.Module):
             # ends at R_s.
             radius = r0_in + (rs_in - r0_in) * s
             speed = ds_in * s + (rs_in - r0_in) * s * (1.0 - s) * raw_t
+        elif self.contact_output == "separation_ratio":
+            # Gauge-free cross-radius form: the network predicts R_c/R_sep.
+            # R_sep is per-case known from the precursor, and the only input
+            # coordinate is the dimensionless shock progress, so no free R0
+            # column exists.  Radius must stay inside the identified shock.
+            radius = closure.R_sep * torch.exp(raw)
+            speed = radius * raw_t
+            if not bool((radius < rs_in).all()):
+                raise ModelError(
+                    "separation_ratio R_c reached or exceeded the identified "
+                    "shock R_s; the air layer would have non-positive thickness"
+                )
         else:
             # Scale-aware variant for multi-radius extrapolation; the output
             # form is the same as softplus_shift.
@@ -464,23 +566,39 @@ class ContactNet(nn.Module):
         )
 
     def describe(self) -> dict[str, Any]:
+        base_inputs = (
+            ["log(R_s/R0)"] if self.time_features == "shock_progress"
+            else ["t_s"]
+        )
+        inputs = list(base_inputs)
+        if self.include_r0_feature:
+            inputs += (
+                ["R0_m * Chebyshev(x)"]
+                if self.scale_basis == "tensor"
+                else ["R0_m"]
+            )
         return {
             "name": "ContactNet",
-            "inputs": (
-                ["t_s", "R0_m"] if self.include_r0_feature else ["t_s"]
-            ),
+            "inputs": inputs,
             "include_r0_feature": self.include_r0_feature,
-            "r0_geometry_role": "physical lower bound in bounded_rs",
+            "scale_basis": self.scale_basis,
+            "r0_geometry_role": (
+                "none: R_c is scaled by R_sep"
+                if self.contact_output == "separation_ratio"
+                else "physical lower bound in bounded_rs"
+            ),
             "geometry": {
                 "sigmoid_rs": "R_c = R_s(t) * sigmoid(raw)",
                 "softplus_shift": "R_c = R0 * (1 + softplus(raw))",
                 "softplus_scaled": "R_c = R0 * (1 + softplus(raw))",
                 "bounded_rs": "R_c = R0 + (R_s(t)-R0)*sigmoid(raw)",
+                "separation_ratio": "R_c = R_sep * exp(raw)",
             }[self.contact_output],
             "contact_output": self.contact_output,
             "r0_input_mode": self.r0_input_mode,
             "time_features": self.time_features,
             "chebyshev_degree": self.chebyshev_degree,
+            "shock_progress_max": self.shock_progress_max,
             "width": self.net[0].out_features,
             "depth": sum(isinstance(m, nn.Linear) for m in self.net) - 1,
             "parameters": sum(p.numel() for p in self.parameters()),

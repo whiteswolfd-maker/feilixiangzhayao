@@ -990,7 +990,7 @@ def contact_interval_from_fractions(
         )
     non_product = np.flatnonzero(~product)
     index = int(non_product[0]) if non_product.size else n
-    last_product = index - 1
+    index - 1
     mixed_start = index
     tail = np.flatnonzero(~mixed[mixed_start:])
     mixed_stop = mixed_start + int(tail[0]) if tail.size else n
@@ -1503,7 +1503,7 @@ def align_event(
     geometry_tolerance_m: float = GEOMETRY_TOLERANCE_M,
 ) -> EventAlignment:
     """Pick the first data-identifiable separation frame and time-align it."""
-    n = len(frames)
+    len(frames)
     candidates: list[int] = []
     skipped_window = 0
     for index, frame in enumerate(frames):

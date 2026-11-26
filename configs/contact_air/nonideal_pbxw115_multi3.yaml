@@ -1,0 +1,25 @@
+# Three-radius base: train R50 + R75 + R150, keep R100 zero-shot.
+#
+# R75 is the local anchor between R50 and R100.  The two-radius R50+R150
+# experiment showed that R100 is not a linear blend of the two endpoints
+# (label-level linear-R0 interpolation: mean 10.4 cell, RMSE 19.8, late-time
+# outliers), so the raw-R0 model could fit both training radii yet miss R100
+# by 30.6 cell.  R75 sits close to R100 (0.075 vs 0.100 m) and should
+# constrain the local scale trend; R150 remains as the larger-radius anchor.
+#
+# This base is the gauge-free ablation (no R0 feature).  The sibling
+# nonideal_pbxw115_multi3_r0.yaml flips only include_r0_feature.
+inherits: nonideal_pbxw115_multi.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_multi3
+
+  cases:
+    - {case_id: r50_pbxw115_q0p1, role: train, charge_radius_m: 0.050,
+       cache: outputs/nonideal/cache/r50_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r75_pbxw115_q0p1, role: train, charge_radius_m: 0.075,
+       cache: outputs/nonideal/cache/r75_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r150_pbxw115_q0p1, role: train, charge_radius_m: 0.150,
+       cache: outputs/nonideal/cache/r150_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: test, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1.npz, synthetic: false}

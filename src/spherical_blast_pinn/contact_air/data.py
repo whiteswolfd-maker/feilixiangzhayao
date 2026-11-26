@@ -34,7 +34,6 @@ from .geometry import (
 )
 from .models import TimeInput
 from .one_d import (
-    EventAlignment,
     OneDDataError,
     RadialCase,
     RadialFrame,
@@ -51,18 +50,6 @@ DTYPE = "float64"
 
 class CaseDataError(RuntimeError):
     """A case cache is missing, inconsistent or not usable for the requested role."""
-
-
-def _as_float(value: Any, name: str, *, positive: bool = False) -> float:
-    try:
-        result = float(value)
-    except (TypeError, ValueError) as exc:
-        raise CaseDataError(f"{name} must be a number, got {value!r}") from exc
-    if not math.isfinite(result) or (positive and result <= 0.0):
-        raise CaseDataError(
-            f"{name} must be finite{' and positive' if positive else ''}, got {result!r}"
-        )
-    return result
 
 
 def _tensor(values: Any, dtype: str = DTYPE):
@@ -489,10 +476,6 @@ class CaseData:
         radius, speed = self.shock.position_and_derivative_torch(t)
         shape = tuple(t.shape)
         return radius.reshape(shape), speed.reshape(shape)
-
-    def shock_at(self, t) -> tuple[Any, Any]:
-        values = np.asarray(t, dtype=np.float64)
-        return self.shock.position(values), self.shock.derivative(values)
 
     def prediction_view(self) -> "PredictionCaseData":
         return PredictionCaseData.from_case(self)

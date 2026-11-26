@@ -1,0 +1,29 @@
+# Engineering all-radius fit -- NOT a zero-shot generalization result.
+#
+# All four measured radii (R50, R75, R100, R150) are training cases here, so
+# the R100 contact/field errors reported for this checkpoint are training-fit
+# errors, not held-out predictions.  It exists to provide the best-fit
+# engineering numbers; the paper's zero-shot result remains the R50-only
+# gauge-free model (outputs/contact_air_pbxw115_sepcoord_nor0), which never
+# trained on R100.
+#
+# The tensor scale basis (raw = A(x) + R0*B(x)) is used because four R0 values
+# make A and B identifiable and the fit is the best available.
+inherits: nonideal_pbxw115_multi3_r0.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_allradii_tensor
+
+  networks:
+    contact:
+      scale_basis: tensor
+
+  cases:
+    - {case_id: r50_pbxw115_q0p1, role: train, charge_radius_m: 0.050,
+       cache: outputs/nonideal/cache/r50_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r75_pbxw115_q0p1, role: train, charge_radius_m: 0.075,
+       cache: outputs/nonideal/cache/r75_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: train, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r150_pbxw115_q0p1, role: train, charge_radius_m: 0.150,
+       cache: outputs/nonideal/cache/r150_pbxw115_q0p1.npz, synthetic: false}

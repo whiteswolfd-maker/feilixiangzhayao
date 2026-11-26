@@ -164,9 +164,9 @@ def main(argv=None) -> int:
 
     prediction = np.load(args.prediction)
     times = np.asarray(prediction["times"], dtype=np.float64)
-    zeta = np.asarray(prediction["zeta"], dtype=np.float64)
+    np.asarray(prediction["zeta"], dtype=np.float64)
     pressure = np.asarray(prediction["pressure"], dtype=np.float64)
-    shock_radius_pred = np.asarray(prediction["shock_radius"], dtype=np.float64)[:, 0]
+    np.asarray(prediction["shock_radius"], dtype=np.float64)[:, 0]
 
     case = load_case(Path(args.cache), role="train")
     r0 = float(case.charge_radius_m)

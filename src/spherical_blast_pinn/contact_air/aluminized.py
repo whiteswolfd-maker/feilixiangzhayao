@@ -30,7 +30,6 @@ from scipy.optimize import brentq
 
 AIR_DENSITY = 1.225
 AIR_GAMMA = 1.4
-AIR_PRESSURE = 101325.0
 
 
 @dataclass(frozen=True)

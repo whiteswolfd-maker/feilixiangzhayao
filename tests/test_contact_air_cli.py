@@ -59,7 +59,22 @@ def test_train_predict_and_evaluate_with_synthetic_fixtures(tmp_path):
     payload = json.loads(report.read_text(encoding="utf-8"))
     assert payload["synthetic"] is True
     assert payload["air"]["n_observations"] > 0
-    assert payload["contact"]["n_contact_frames"] > 0
+    contact = payload["contact"]
+    assert contact["n_contact_frames"] > 0
+    for key in (
+        "contact_cell_width_m", "mean_violation_cells",
+        "rmse_violation_cells", "max_violation_cells", "signed_offset_cells",
+        "zero_width_frames", "positive_width_frames",
+        "prediction_time_step_s", "contact_time_step_s",
+        "time_grid_resolution",
+    ):
+        assert key in contact
+    assert contact["zero_width_frames"] + contact["positive_width_frames"] == (
+        contact["n_contact_frames"]
+    )
+    # The smoke prediction uses 12 time nodes, far fewer than its contact
+    # frames, so the report must not claim an adequate grid.
+    assert contact["time_grid_resolution"].startswith("coarse")
 
 
 def test_contact_learning_rate_priority_and_resume_restore(tmp_path):
@@ -163,3 +178,27 @@ def test_checkpoint_describe_treats_a_missing_time_reference_as_seconds():
                             current_scaled) is True
     # A missing description block cannot be verified, so it is not accepted.
     assert describe_matches(None, current_scaled) is False
+
+
+def test_config_error_is_reported_and_returns_exit_code_six(tmp_path, capsys):
+    missing = tmp_path / "missing.yaml"
+    code = cli.main(["precheck", "--config", str(missing), "--case", "x"])
+    assert code == 6
+    assert "configuration file not found" in capsys.readouterr().err.lower()
+
+
+def test_train_metadata_records_the_merged_configuration(tmp_path):
+    from spherical_blast_pinn.config import load_config
+
+    train_dir = tmp_path / "train"
+    code = cli.main([
+        "train", "--config", str(SMOKE), "--cases", "all",
+        "--max-loops", "1", "--output-dir", str(train_dir),
+    ])
+    assert code == 0
+    payload = json.loads((train_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    merged = load_config(SMOKE)
+    assert payload["merged_config_sha256"] == merged.sha256()
+    assert payload["merged_config"] == merged.to_dict()
+    # The entry-file hash alone cannot pin an inheriting configuration.
+    assert payload["config_sha256"] != payload["merged_config_sha256"]

@@ -445,3 +445,161 @@ R100 零样本：contact 11.1 cell，coverage 1.8%，air rho/u/p = 0.211/0.0182/
 5. **joint 模式是单向耦合**：ContactNet 只受接触标签监督，PDE/界面/RH 不反传；
    论文应写“数据驱动接触面 + 物理约束空气场”，不能宣称物理约束帮助接触面外推。
    R100 是“给定目标算例实测激波轨迹、无微调”的跨半径空气场预测。
+
+---
+
+## 6. 2026-11-25 接触面误差诊断与优化
+
+### 6.1 结论先行
+
+- **R50 的接触误差是优化预算不足，不是标签或容量。** 官方 evaluate 为
+  0.90 cell 平均 violation / 1.70 cell RMSE；同一损失、同一架构的独立接触子问题
+  拟合约 2.6 万步可到 0.06 / 0.13 cell；对同一标签做 degree-30 Chebyshev
+  最小二乘可到 0.12–0.16 cell。6600 loop 的 joint 训练只给 ContactNet 6600 步
+  Adam，损失下降 6 个数量级后 Adam 第二矩已陈旧，训练结束时仍在下降。
+- **R100 零样本接触误差不能由 R50-only 训练识别。** 训练只见过 R0=0.05，
+  raw R0 的第一层列与 bias 完全共线：把该列和 poly R0 系数置零并补偿 bias 后，
+  R50 预测逐位不变，R100 预测从 13.25 变到 30.0 cell；gauge 扫描给出 8.9–122 cell。
+  所以当前 11.1 cell 是**测试集上选出的 gauge**，不是泛化估计。尺度不变基线
+  （no-R0）约 27.6 cell，`R0/R_sep` 约 36.8 cell。
+- 数据本身确实非自相似：R100 的 `s=(Rc-R0)/(Rs-R0)` 在相同 theta 下比 R50 大
+  约 +0.00325（最大 +0.00476），对应 `lambda_sep` 0.088→0.172、V_sep +2.3%、
+  E_sep −23%。一个正确的常数 s 偏移会把 R100 降到约 3.5 cell，但该偏移在
+  R50 数据里没有可识别信号。
+- **唯一合同内的根治办法：增加至少一个非 R100 的训练半径**（例如 R75 或
+  R150），让 R0 方向由数据识别。继续在 R50-only 上调架构/损失，只会改变
+  gauge 而不会产生可泛化的尺度律。
+
+### 6.2 已实现改动
+
+- `training.contact_inner_steps`（本轮 4）与 `training.contact_learning_rate`
+  （本轮 2e-4）：每个 loop 额外做 ContactNet-only Adam 更新，复用同一批标签、
+  不消耗训练随机数、不更新 AirNet，并逐步做梯度隔离/参数未移动检查。
+  新配置 `configs/contact_air/nonideal_pbxw115_contactinner.yaml`（`loops: 6600`）。
+- 检查点 version 7；version 6 仍可用于 predict/evaluate；`describe_matches`
+  只比较行为字段，修复旧检查点因新增纯描述键（`r0_geometry_role`）被误拒的问题。
+- `evaluate` 增加 cell 单位 mean/RMSE、正宽/零宽 coverage、signed offset（仅诊断，
+  不是训练标签）、时间网格分辨率；`predict --n-times` 默认 1024。
+- joint 训练写入正确的 `stage_state`；续训核对 `training_mode`；joint 下拒绝
+  `contact_target="point"`（该目标只在 alternating 实现）。
+
+### 6.3 结果
+
+`outputs/contact_air_pbxw115_contactinner/`，6600 loop，4 内步/loop（26,400
+ContactNet 步），contact lr 2e-4，其余与 baseline 相同；R100 只在最后评估一次。
+
+| 指标 | baseline（1 步/loop） | contactinner（4 步/loop） | 变化 |
+|---|---:|---:|---:|
+| R50 接触 mean（cell） | 0.883 | **0.187** | −79% |
+| R50 接触 RMSE（cell） | 1.675 | **0.467** | −72% |
+| R50 接触 coverage | 23.7% | **47.0%** | +23.3 pp |
+| R50 空气 rho/u/p RMSE | 0.02333 / 0.00975 / 0.00782 | 0.02239 / **0.00616** / 0.00752 | −4% / **−37%** / −4% |
+| R100 接触 mean（raw gauge） | 11.09 | 12.80 | +15%（gauge 摆动） |
+| R100 接触 mean（gauge-zero） | 27.60 | 27.43 | ≈0 |
+| R100 空气 rho/u/p RMSE | 0.02179 / 0.00981 / 0.00351 | 0.02073 / **0.00659** / 0.00338 | −5% / **−33%** / −4% |
+| max abs(Rc_dot) | 22.5 km/s | **5.2 km/s** | −77% |
+
+对比用两边各自 1024 时间点的预测网格（baseline 的旧 JSON 用 983 点，官方数为
+0.899/1.698；1024 网格下为 0.883/1.675，差异是插值，不是模型变化）。
+
+关键读法：
+
+- R50 接触误差降了约 4.7 倍（mean）/ 3.6 倍（RMSE），且 signed offset 约 0，
+  说明不是把误差移到区间另一侧。
+- **R100 空气场（真正的零样本指标）改善明显**：u RMSE −33%，rho/p −4–5%。
+  原因是更好的 ContactNet 同时给出更准的 `zeta` 映射和更平滑的 `Rc_dot`
+  （端点尖峰 22.5→5.2 km/s），AirNet 的网格速度和数据坐标因此更物理。
+- R100 接触 raw 指标从 11.09 变 12.80，但 gauge-zero 基线 27.60→27.43 基本不变：
+  这是单半径目标下不可识别的 R0 gauge 在两次训练间的摆动，不是物理退化。
+  不能用 raw R100 接触数比较两个模型。
+
+复现命令（配置已固定 `loops: 6600`，不需要 `--max-loops`）：
+
+```bash
+PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air train   --config configs/contact_air/nonideal_pbxw115_contactinner.yaml   --cases all --output-dir outputs/contact_air_pbxw115_contactinner
+PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air predict   --config configs/contact_air/nonideal_pbxw115_contactinner.yaml   --case r50_pbxw115_q0p1   --checkpoint outputs/contact_air_pbxw115_contactinner/last.pt   --output outputs/contact_air_pbxw115_contactinner/pred_r50.npz   --n-times 1024 --n-zeta 64
+PYTHONPATH=src python -m spherical_blast_pinn.cli.contact_air evaluate   --config configs/contact_air/nonideal_pbxw115_contactinner.yaml   --case r50_pbxw115_q0p1   --prediction outputs/contact_air_pbxw115_contactinner/pred_r50.npz   --output outputs/contact_air_pbxw115_contactinner/eval_r50.json
+```
+
+baseline 的同网格对比预测/评估在
+`outputs/contact_air_pbxw115_contactinner/baseline_1024/`。
+
+### 6.4 下一步（按优先级）
+
+1. **生成 R75 或 R150**（同一 Q0=1 GPa / QA=0.02 deck），导入为标准一维源并
+   build-cache，设 `role: train`；R100 保持 `role: test`。用 R75 或 R50
+   holdout 选超参，绝不用 R100 选。
+2. 用更平滑的时间基（`chebyshev_degree: 10` 或曲率惩罚）压掉 Chebyshev-30 的
+   22 km/s 端点尖峰；它不影响接触位置标签，但污染 AirNet 的网格速度。
+   在 R75 上验证，不要按 R100 选。
+3. 修复 `CaseData.subset_frames` 改变 time-input window 的问题，再启用
+   R50 holdout 验证。
+4. 明确 similarity 时间输入：文档的 `T_star/similarity_input_divisor` 还是
+   当前实现的 `(t-t0)/(t_end-t0)`。两者都不能解释 R100 偏移，但合同和可复现性
+   必须统一。
+5. Miller 产物闭合：当前从 `(E0, lambda=0)` 在 t0 重启，`p_c(t0)` 约为测量接触侧
+   压力的 13 倍，AirNet 的 ζ=0 压力因此低 1.8–2.5 倍；改用 `(E_sep, lambda_sep)`
+   会让 interface log-MSE 从 0.022 升到 2.18 并把 E 推成负值。均匀产物闭合无法
+   表示晚期 pV/ω 增长。建议停止把未标定的 p_c 当作 AirNet 的硬压力目标，或
+   重新标定/替换产物模型；这是独立的物理决策。
+6. 多种子重复并报告全部种子；不要只挑对 R100 有利的 gauge。
+
+### 6.5 Gauge-free 接触坐标实验（separation_ratio + shock_progress）
+
+6.1 的 gauge 分析说明：只要 ContactNet 有一个自由的 raw-R0 输入列，单半径训练
+就无法确定它的尺度斜率。为了完全移除这个自由度，增加了可选形式：
+
+```text
+R_c = R_sep * exp(raw)
+raw = Chebyshev_30( 2 * log(R_s/R0)/log(30) - 1 )
+```
+
+- `R_sep`、`R0` 是每例已知量（前置/装药），`R_s(t)` 是预测时给定的实测激波轨迹；
+- 输入只有无量纲的激波进度 `log(R_s/R0)`，**没有 raw R0 列**，所以不存在
+  上一节的 gauge；
+- `training.contact_warm_start: interval_lower` 在 loop 1 前用区间**下界**
+  （标签，不是中点）对多项式 skip 做一次 ridge 最小二乘，并把 MLP 输出头置零；
+  随后仍最小化普通区间 hinge，不消耗随机数；
+- 配置：`configs/contact_air/nonideal_pbxw115_sepcoord.yaml`。
+
+为什么是这个坐标：在相同 `log(R_s/R0)` 下，实测 `R_c/R_sep` 曲线在 R50/R100
+之间比 `(R_c-R0)/(R_s-R0)` 更接近塌缩；对 R50 标签做 degree-25/30 最小二乘
+（只用 R50）再原样应用到 R100，得到 **7.2 cell mean / 9.1 RMSE**，而
+`(R_c-R0)/(R_s-R0)` 是约 28 cell。这直接说明两例不是“无规律”，而是存在一个
+低维、平滑的非自相似趋势；但**坐标是在看过 R100 诊断后从 25 个候选里选的**，
+两点数据无法区分“规律”和“巧合”。
+
+结果（6600 loop，warm start + 普通 hinge；R100 只在最后评估一次）：
+
+| 指标 | baseline（raw R0） | contactinner | sepcoord | **sepcoord_nor0（全 gauge-free）** |
+|---|---:|---:|---:|---:|
+| R50 接触 mean / RMSE（cell） | 0.883 / 1.675 | 0.187 / 0.467 | **0.016 / 0.050** | **0.016 / 0.050** |
+| R50 接触 coverage | 23.7% | 47.0% | **82.9%** | **82.9%** |
+| R100 接触 mean / RMSE（cell） | 11.09 / 13.24 | 12.80 / 15.05 | **7.20 / 9.13** | **7.20 / 9.13** |
+| R100 接触 gauge-zero | 27.60 / 30.00 | 27.43 / 29.95 | **无 gauge（无 R0 列）** | **无 gauge** |
+| R50 空气 rho/u/p RMSE | 0.02334/0.00975/0.00783 | 0.02240/0.00616/0.00752 | 0.02461/0.00845/0.00760 | **0.02063/0.00720/0.00720** |
+| R100 空气 rho/u/p（raw） | 0.02180/0.00981/0.00351 | 0.02073/0.00659/0.00338 | 0.02522/0.01214/0.01966 | **0.02300/0.00643/0.00683** |
+| R100 空气 p（gauge-zero） | 0.00780 | 0.00750 | 0.00718 | **无需 gauge（已去掉 R0）** |
+
+读法：
+
+- sepcoord 的 R50 接触 0.016/0.050 cell 已接近多项式拟合下限（0.013–0.05）；
+  R100 接触 7.20/9.13 是**无 R0 自由列**的结果，不再是 gauge 摆动。
+- **AirNet 也有同样的 raw-R0 gauge**：同一 R50 拟合下，把 AirNet 第一层 R0 列
+  置零并补偿 bias（R50 逐位不变），R100 p RMSE 会从 0.0034 变 0.0075
+  （contactinner）或从 0.0197 变 0.0072（sepcoord）。所以跨 run 比较 raw R100
+  空气 p 是无效的；必须看 gauge-zero。sepcoord 的 raw p 变差是 AirNet 的 gauge
+  抽取不利，不是接触坐标的物理退化。
+- gauge-zero 空气 u：baseline 0.0090 → contactinner 0.0058 / sepcoord 0.0078，
+  说明“更准的接触几何”确实改善了 u（约 35%），但 p 的 raw 改善主要是 gauge。
+- **完全 gauge-free 组合**（sepcoord ContactNet + AirNet `include_r0: false`，
+  `outputs/contact_air_pbxw115_sepcoord_nor0/`）：R50 接触 0.016/0.050、
+  R100 接触 7.20/9.13；R100 空气 rho/u/p = 0.02300/0.00643/0.00683。
+  这是目前最诚实、最可复现的跨半径数字：没有哪个网络依赖 raw R0 的随机斜率。
+  与 baseline 的 raw p=0.00351 相比，p 略差，但那个 raw p 是 AirNet 的 gauge 抽取；
+  与 gauge-zero 0.00780 相比，p 改善约 12%，u 改善约 29%（0.00901→0.00643）。
+
+**必须带上的限制**：该坐标和 7 cell 量级的 R100 数字使用了 R100 诊断来选坐标，
+不是独立的零样本证据。写论文前应生成 R75 或 R150 并在其上验证；如果没有新
+半径，只能把它作为“诊断/实验”，并同时报告 gauge-zero 基线（约 27.5 cell）和
+raw-R0 的 gauge 摆动范围。

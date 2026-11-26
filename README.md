@@ -365,8 +365,39 @@ s_fE = s_E / T_star
   分项。
 - 多半径均衡采样；空气数据先抽帧再抽帧内点；接触标签用自己的时刻；只在有效
   轨迹段采样；先不加激波附近额外权重。
-- 缓存 schema **version 7**；检查点 **version 5**。旧格式（包括 version 4 的
-  theta 权重检查点）明确拒绝并要求重建。
+- 完整的 `training_mode: alternating` 之外还有显式的 `training_mode: joint`
+  实验入口（当前非理想 PBXW-115 配置使用）。joint 模式下 flow 项里的 ContactNet
+  几何被 detach，ContactNet 只从 `contact_data_weight * contact_data_loss`
+  得到梯度，因此接触面本质上是独立的区间回归；AirNet 侧的损失变化不会改变接触
+  网络（baseline、A_logfix、logboundary 的 ContactNet 权重逐位相同）。
+  `training.contact_inner_steps`（默认 1）在每个 loop 内额外做 N-1 次
+  ContactNet-only Adam 更新：复用同一批标签、不消耗训练随机数、不评估或更新
+  AirNet，并逐步执行与正式接触阶段相同的梯度隔离和参数未移动检查。
+  `training.contact_learning_rate`（默认空 = 使用 `learning_rate`）只设置
+  ContactNet 的初始 Adam 学习率。二者都写入每 loop 的 history 和
+  `run_metadata.json`；检查点的 `contact_inner_steps` 不一致时拒绝续训。
+  实测 R50 PBXW-115：6600 loop × 1 步的接触 RMSE 为 1.70 cell；同一损失/架构
+  约 2.6 万步可到 0.2–0.4 cell，说明 6600 步是优化预算不足，不是容量或标签极限。
+- 缓存 schema **version 8**；检查点 **version 7**。version 6 检查点仍可用于
+  `predict`/`evaluate`（网络 payload 相同），但续训只在保存的
+  `contact_inner_steps` 与当前配置一致时接受；version 5 及更旧格式明确拒绝并
+  要求重建。`describe_matches` 只比较行为相关字段，后续版本新增的纯描述字段
+  （如 `r0_geometry_role`）不会让旧检查点失效。
+- 可选的 gauge-free 接触形式
+  `networks.contact_output: separation_ratio`（`R_c = R_sep exp(raw)`）配
+  `networks.contact.time_features: shock_progress`：输入是固定的
+  `log(R_s/R0)/log(shock_progress_max)` Chebyshev 基（`shock_progress_max`
+  默认 30.0，是数值尺度，不是逐例选择），**没有自由 raw-R0 MLP 列**，因此
+  单半径 gauge 不存在。`training.contact_warm_start: interval_lower` 在 loop 1
+  之前用区间下界（标签，不是中点）对多项式 skip 做一次 ridge 最小二乘初始化，
+  并把 MLP 输出头置零；随后仍最小化普通区间 hinge，不消耗随机数。配置见
+  `configs/contact_air/nonideal_pbxw115_sepcoord.yaml`。该坐标是两半径经验塌缩
+  （`R_c/R_sep` 对 `log(R_s/R0)`），坐标选择用到了 R100 诊断，**在 R75/R150
+  验证之前只能作为实验/诊断，不能作为论文泛化结论**。
+- 检查点先写同目录临时文件，再用 `os.replace` 原子替换，写入失败或磁盘满
+  不会破坏已有的 `last.pt`；`run_metadata.json` 同时记录入口 YAML 的文件哈希
+  和**合并后**的完整配置及 `Config.sha256()`（这样修改 `inherits` 的父配置也能
+  追踪）。命令行统一捕获 `ConfigError` 并返回退出码 6。
 - 检查点保存两个网络、两个优化器、阶段状态、RNG、配置、数据身份、固定验证
   样本；恢复先核对再应用。网络元数据中的 `time_reference_s`、`time_input`
   模式、输入原点/尺度规则和 `similarity_input_divisor` 也参与核对：旧检查点
@@ -535,17 +566,110 @@ SHA-256 前后校验。汇总脚本要求实验清单，核对预期文件/检�
 
 ## 8. 数据状态与未解决项
 
-- 当前有 10 个真实 d3plot state 算例：R50–R500，每例 1002 个 state；标准与
-  缓存位于 `outputs/fullframes/standard|` 与 `outputs/fullframes/cache|`。
-  R550–R1000 的数据已于 2026-11-23 删除。
-- 二进制 ALE1D 读取已实现（`scripts/import_lsdyna_d3plot_1d.py`），读取
-  d3plot 第一个体积平均层；`BEAMIP=10` 的逐 ALE 组层不进入训练。
+### 8.1 当前数据（非理想 PBXW-115）
+
+- 只有两个真实 ALE1D d3plot 算例：R50（R0=0.05 m，1 ms）和 R100
+  （R0=0.10 m，2 ms），每例 1002 state × 50,000 cell。标准源在
+  `G:/50-500/nonideal/{50,100}`，缓存 version 8 在 `outputs/nonideal/cache/`。
+  R50 训练，R100 零样本测试；R550–R1000 的旧数据已于 2026-11-23 删除。
+- 接触标签是实际单元边界 `[low,up]`，宽度恰为 0 或 1 个单元（约 10% 为零宽），
+  单调；没有中点标签。空气观测只取 `contact_up` 到激波之间的纯空气单元；
+  空气质量严格守恒（641.408 kg）。
+- **产物侧体积平均密度在约 150 µs 后不守恒**：由 `alpha_product=1` 单元积分出的
+  产物质量从 0.938 kg 增长到 5.24 kg（R50，frame 1001），密度在
+  1.792 kg/m³ = 0.1% rho0 处形成平台；空气侧密度/质量正常。该字段不进入 PINN
+  （AirNet 只用空气单元，接触标签只用 alpha），但任何产物侧热力学标定都不能
+  使用它，Miller 闭合也不能由它反推。
+- 前置分离态与数据 t0 状态不一致：理论 `Rc0/Rs0` 比 t0 首个接触标签内
+  12.3/23.3 mm，数据在 t0 已比分离态多膨胀约 2.7/5.1 µs。该差异按实际大小
+  记录，不修改理论参数。
+- **材料参数 provenance 未核验**：缓存记录 `material_source_verified: false`；
+  当前配置用 Yue (2017) Table 4.2 的 JWL（A=372.9 GPa, B=5.412 GPa, R1=4.453,
+  R2=1.102, omega=0.344）和 deck 有效后燃值（Q0_eff=1 GPa, QA_eff=0.02, p 用
+  Mbar, E0=6 GPa），而 `G:/50-500/nonideal/README_nonideal.txt` 列的是另一组
+  Miller/Schwer 论文值。两者是否指同一个生产 deck 的材料卡，必须在写论文前
+  对照 `R50_pbxw115_prod/R50.k` 核实；这不改变 R0-gauge 诊断（两例用同一
+  precursor dict），但会削弱“R0 非自相似就是物理后燃”的论断。
 - 接触阈值、激波 prominence/距离参数仍是配置值，尚未由独立实验确认。
-- 材料卡继承自理想炸药 R50 deck（模板文件不属于本项目）；其余半径只改了输出
-  块，使用同一材料卡。
-- 训练集为 R50–R500；按半径带划分的 R550–R1000 验证集已随数据删除。
-- `outputs/` 下的 `similarity_check_20261118_d3plot_*` 是只读诊断结果，不进入
-  训练；旧 profile 数据和旧结果已删除。
+
+### 8.2 接触面误差诊断（2026-11-25）
+
+- **R50（训练）**：官方 evaluate 平均 violation 0.90 cell、RMSE 1.70 cell、
+  coverage 23.7%。这不是标签或容量极限：evaluate violation 的标签下限是 0
+  （区间中心总在区间内）；对同一标签做 degree-30 Chebyshev 拟合，到区间中心的
+  残差约 0.12–0.16 cell，raw-logit 空间 0.071/0.157，Rc 空间可到
+  0.013/0.049 cell。同一损失/架构的独立接触子问题拟合约 2.6 万步可到
+  0.06/0.13 cell。6600 loop 的 joint 训练只给 ContactNet 6600 步 Adam，
+  损失下降 6 个数量级后 Adam 第二矩已陈旧，训练结束时仍在下降。
+  `training.contact_inner_steps` 就是针对这一点（本轮 4 步/loop）。
+  实测结果（`outputs/contact_air_pbxw115_contactinner/`，同 6600 loop、同数据，
+  4 内步/loop = 26,400 ContactNet 步，contact lr 2e-4）：R50 接触
+  0.187 cell / 0.467 RMSE / coverage 47.0%（baseline 0.883/1.675/23.7%）；
+  R50 空气 u RMSE 0.00975→0.00616；R100 空气 u RMSE 0.00981→0.00659；
+  `max|Rc_dot|` 22.5→5.2 km/s。R100 接触 raw gauge 11.09→12.80，但
+  gauge-zero 27.60→27.43（不变）；见下一条。
+- **R100（零样本，baseline）**：11.10 cell / RMSE 13.25 / coverage 1.8%，
+  几乎全部是系统性向内偏置（晚期约 −13.8 cell）。
+- **R100 的误差不能由 R50-only 训练确定**。在 `s=(Rc-R0)/(Rs-R0)` 坐标下，
+  R100 相对 R50 有真实的非自相似偏移（+0.00325 均值，最大 +0.00476；
+  `lambda_sep` 0.088→0.172，V_sep +2.3%，E_sep −23%）。把 R50 曲线直接搬到
+  R100 是约 27.6 cell（no-R0 实验），`R0/R_sep` 是 36.8 cell；raw-R0 的
+  11.1 cell 来自一个 +17.4 cell 的“R0 杠杆”。但训练只见过 R0=0.05，
+  raw R0 的第一层列与 bias 完全共线：把该列与 poly R0 系数置零并补偿 bias
+  后，R50 预测逐位不变，R100 预测从 13.25 变到 30.0 cell；gauge 扫描给出
+  8.9–122 cell。**因此 11.1 是测试集上选出的 gauge，不是泛化估计。**
+  一个正确的常数 s 偏移会把 R100 降到约 3.5 cell（4 阶 u 响应约 2.0，
+  精确响应约 0.9），但该偏移在 R50 数据中没有可识别信号。可达到的误差阶梯是
+  `27.6 (无校正) -> 11.1 (当前 gauge) -> 3.4 (常数偏移) -> 2.0 (4 阶) ->
+  0.9 (精确 R0 响应)`；主导增益是一个一参数偏移，只能由第二个训练半径识别。
+- **gauge-free 接触形式**：`contact_output: separation_ratio`
+  （`R_c = R_sep exp(raw)`）+ `time_features: shock_progress`
+  （固定 `log(R_s/R0)/log(30)` 的 Chebyshev 基）+ `contact_warm_start:
+  interval_lower`。它没有自由 raw-R0 列，因此不存在上面的 gauge。R50 接触
+  0.016/0.050 cell、coverage 82.9%；R100 接触 7.20/9.13 cell（baseline raw
+  11.09/13.24，gauge-zero 27.60/30.00）。这个坐标是两半径经验塌缩
+  （`R_c/R_sep` 对 `log(R_s/R0)`），坐标选择用到了 R100 诊断，**必须在
+  R75/R150 上验证后才能作为论文泛化结论**。
+- **AirNet 也有同样的 raw-R0 gauge**：单半径训练下，AirNet 第一层的 R0 列与
+  bias 共线；把该列置零并补偿 bias（R50 逐位不变）后，同一 R50 拟合的 R100
+  p RMSE 会从 0.0034 变 0.0075（contactinner）或从 0.0197 变 0.0072
+  （sepcoord）。因此跨 run 比较 raw R100 空气 p 无效；这也解释了为什么
+  sepcoord 的 raw p 看起来变差而 gauge-zero p 反而略好。
+- **完全 gauge-free 组合**：sepcoord ContactNet + `air.include_r0: false`
+  （`configs/contact_air/nonideal_pbxw115_sepcoord_nor0.yaml`，
+  `outputs/contact_air_pbxw115_sepcoord_nor0/`）。R50 接触 0.016/0.050；
+  R100 接触 7.20/9.13 cell（无 R0 列，无 gauge）；R100 空气
+  rho/u/p = 0.02300/0.00643/0.00683。与 baseline 的 gauge-zero 空气
+  （rho/u/p 0.02281/0.00901/0.00780）相比，u 改善约 29%、p 约 12%；
+  baseline 的 raw p=0.00351 是 AirNet gauge 抽取，不是可复现的泛化。
+- 结论：要真正降低 R100 零样本接触误差，必须增加至少一个非 R100 的训练半径
+  （例如 R75 或 R150），让 R0 方向由数据识别；或者在论文中明确把当前 R100
+  数字写成“给定实测 `R_s` 轨迹 + 不可识别的 R0 gauge”，并同时报告 no-R0 的
+  约 28 cell 尺度不变基线。不要用 R100 指标选模型或超参。
+- Chebyshev-30 存在端点导数尖峰：`|Rc_dot|` 可达 22 km/s，前 8/984 帧贡献
+  R50 接触平方损失的 38.6%，并主导接触阶段 interface/PDE 的均方。它不影响
+  接触位置标签，但污染 AirNet 的网格速度。独立拟合中 MLP + degree-10 poly
+  在同样 R50 拟合（0.106 mean / 0.270 RMSE）下把尖峰降到约 4.4 km/s
+  （纯 degree-10 多项式对区间中心的拟合只能到约 1.5 cell，MLP 是必需的）；
+  换基或加曲率惩罚应在有中间半径后按 R50/验证选择，不要按 R100 选。
+
+### 8.3 其他未解决项
+
+- similarity 时间输入的实现与 AGENTS 文档不一致：`CaseData.time_input` 总是传
+  `window=t_end-t0`，`similarity_input_divisor` 实际未被使用；检查点如实记录
+  `"case.t_end - case.t0 (window)"`。两种约定都不含绝对后燃时间，均不能解释
+  R100 偏移，但这是合同/可复现性问题，需要明确取舍。
+- `CaseData.subset_frames` 会用子集末帧重算 `t_end`，从而改变 window 输入；
+  在内置 holdout 验证下，被留出的帧会落在训练输入范围之外。使用 holdout 前
+  必须先修。
+- Miller 产物闭合从 `(E0, lambda=0)` 在 t0 重启，而不是从前置
+  `(E_sep, lambda_sep)` 出发：`p_c(t0)` 约 289 MPa，是测得的接触侧空气压力
+  （21.8 MPa）的 13 倍、前置 `p_c_t0` 的 8.9 倍；AirNet 的 ζ=0 压力因此比数据
+  低 1.8–2.5 倍。改用 `(E_sep, lambda_sep)` 会让 interface log-MSE 从 0.022
+  升到 2.18 并把 E 推成负值；均匀产物闭合本身也无法表示晚期 `pV/omega` 的
+  增长（需要 E+λQ 到 3.4 GPa，而 Q0=1 GPa 最多补 0.9 GPa）。这是 AirNet
+  接触侧压力的主要建模误差，不是接触位置向内偏置的原因；修法需要重新标定或
+  替换产物闭合，属于独立的物理决策。
 
 ## 9. 仓库布局
 
@@ -556,12 +680,12 @@ src/spherical_blast_pinn/
     one_d.py       标准一维入口、接触区间、激波检测、事件对齐
     precursor.py   CJ + JWL 等熵释放 + 空气 Hugoniot，epsilon/t0/Rc0/Rs0
     geometry.py    ShockTrajectory（PCHIP）、ContactIntervalTable、初始几何
-    data.py        标准源 -> CaseData/Cache（v7）
-    models.py      ContactNet / AirNet / JWL 闭合
+    data.py        标准源 -> CaseData/Cache（v8，Miller 前置）
+    models.py      ContactNet / AirNet / JWL/Miller 闭合
     mapping.py     zeta 映射与三条空气残差
     losses.py      AirNet/ContactNet 损失、有限马赫数 RH、数据坐标
     sampling.py    帧优先采样、标签时刻、右边界资格
-    trainer.py     两个持久 Adam 的交替训练、隔离检查、检查点
+    trainer.py     两个持久 Adam 的交替/joint 训练、接触内步、隔离检查、检查点
     cli.py         precheck/build-cache/train/predict/evaluate
     testing.py     小型工程夹具默认值
   cli/contact_air.py   唯一 CLI 的转发入口

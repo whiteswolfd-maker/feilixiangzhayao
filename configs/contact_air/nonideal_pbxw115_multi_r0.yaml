@@ -1,0 +1,16 @@
+# Raw-R0 arm of the multi-radius A/B.
+#
+# Identical data, seed, loss, warm start and schedule as
+# nonideal_pbxw115_multi.yaml; the only change is that the first layer sees the
+# raw R0 (metres) in addition to the Chebyshev(log(R_s/R0)) basis.  Training
+# radii are 0.05 and 0.15 m, so the R0 column is identifiable and R100
+# (R0=0.10 m) is interpolation, not a gauge draw.  Keep R100 out of training.
+inherits: nonideal_pbxw115_multi.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_multi_r0
+
+  networks:
+    contact:
+      include_r0_feature: true
+      r0_input: raw

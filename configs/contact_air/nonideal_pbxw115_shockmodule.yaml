@@ -1,0 +1,21 @@
+# First shock-boundary experiment: fixed low-dimensional Chebyshev shock
+# module + inverse-RH consistency at zeta=1.  No third network.
+#
+# The closure is fitted to the R50 ALE shock only and evaluated at R100 with
+# the R50 coefficients; the R100 cache's original shock arrays are replaced.
+# The AirNet still solves inside zeta=(r-Rc)/(Rs-Rc); the shock is a prescribed
+# boundary, and the consistency term ties the AirNet post-shock state to the
+# prescribed D_s.
+inherits: nonideal_pbxw115_logboundary.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_shockmodule
+  cases:
+    - {case_id: r50_pbxw115_q0p1, role: train, charge_radius_m: 0.050,
+       cache: outputs/nonideal/cache/r50_pbxw115_q0p1_closure.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: test, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1_closure.npz, synthetic: false}
+
+  training:
+    shock_consistency_weight: 0.1
+    shock_consistency_start_loop: 660

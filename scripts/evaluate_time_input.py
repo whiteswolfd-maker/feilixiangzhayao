@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 
@@ -296,7 +295,6 @@ def main(argv=None) -> int:
     all_cases = train_cases + validation_cases
     points_train = base._points(legacy, train_cases)
     points_validation = base._points(legacy, validation_cases)
-    points = {"train": points_train, "validation": points_validation}
 
     paths = {
         "A_last": Path(args.a_last), "A_best": Path(args.a_best),

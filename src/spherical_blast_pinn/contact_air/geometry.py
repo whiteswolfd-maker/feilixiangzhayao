@@ -211,20 +211,6 @@ class ShockTrajectory:
             return None
         return self.segments[0].start, self.segments[-1].end
 
-    @property
-    def domain_min(self) -> float:
-        domain = self.domain
-        if domain is None:
-            raise GeometryError(f"case {self.case_id!r}: no continuous R_s segment")
-        return domain[0]
-
-    @property
-    def domain_max(self) -> float:
-        domain = self.domain
-        if domain is None:
-            raise GeometryError(f"case {self.case_id!r}: no continuous R_s segment")
-        return domain[1]
-
     def _segment_at(self, t: float) -> PchipSegment | None:
         for segment in self.segments:
             if segment.start <= t <= segment.end:
@@ -244,9 +230,6 @@ class ShockTrajectory:
 
     def has_slope(self, t: float) -> bool:
         return self._segment_at(float(t)) is not None
-
-    def is_covered(self, t: float) -> bool:
-        return self.has_slope(t)
 
     def continuous_interval_containing(self, t: float) -> tuple[float, float]:
         span = self._segment_span_at(float(t))
@@ -315,9 +298,6 @@ class ShockTrajectory:
             out[index] = float(segment.derivative_numpy(np.asarray([float(value)]))[0])
         return out[0] if values.ndim == 0 else out.reshape(values.shape)
 
-    def position_and_derivative(self, t: float | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        return self.position(t), self.derivative(t)
-
     def position_and_derivative_torch(
         self, t: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -348,9 +328,6 @@ class ShockTrajectory:
                 f"t={missing[:3].tolist()} s; extrapolation and gap filling are forbidden"
             )
         return position, derivative
-
-    def values_torch(self, t: torch.Tensor) -> torch.Tensor:
-        return self.position_and_derivative_torch(t)[0]
 
     def require_covering(self, t: float) -> None:
         if self._segment_at(float(t)) is not None:

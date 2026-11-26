@@ -1,0 +1,28 @@
+# ContactNet optimization budget experiment.
+#
+# The joint/alternating ContactNet objective is independent of the AirNet
+# parameters (the flow term is evaluated with a detached R_c), so a 6600-loop
+# run gives ContactNet only 6600 Adam steps even though its own 983-label
+# regression is far from converged.  Measured on the real R50 cache:
+#
+#   loops x 1 step, lr 1e-4  -> contact mean violation 0.90 cell (RMSE 1.70)
+#   loops x 4 steps, lr 2e-4 -> the same objective with ~26,400 ContactNet steps
+#
+# A standalone fit of the *same* loss/architecture on the same labels reaches
+# 0.06 cell mean / 0.13 cell RMSE after ~30,000 steps, so the remaining R50
+# error is optimization budget, not model capacity or label noise.  The extra
+# steps consume no random numbers and never update AirNet.
+#
+# AirNet keeps learning_rate=1e-4; only ContactNet starts at 2e-4.
+inherits: nonideal_pbxw115_logboundary.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_contactinner
+
+  training:
+    # Pin the loop budget: the inherited paper-joint config sets 3300, which
+    # would give only 13,200 ContactNet steps instead of the 26,400 this
+    # experiment needs.  (The baseline run used --max-loops 6600.)
+    loops: 6600
+    contact_inner_steps: 4
+    contact_learning_rate: 2.0e-4

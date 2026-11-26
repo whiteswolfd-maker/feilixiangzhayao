@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import statistics
 import sys
 from pathlib import Path
@@ -937,7 +936,6 @@ def main(argv=None) -> int:
     # Group consistency: the same tag must not mix checkpoints or configs.
     for tag, entry in output["checkpoints"].items():
         hashes = set()
-        configs = set()
         loops = set()
         for item in entry["seeds"].values():
             for file in item["files"]:

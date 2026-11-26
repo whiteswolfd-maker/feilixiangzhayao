@@ -1,0 +1,23 @@
+# Local bracketing arm: train on R75 + R150 only, keep R100 zero-shot.
+#
+# The three-radius R50+R75+R150 raw-R0 model fit all training radii but still
+# missed R100 by 10.3 cell (R0 dependence is not globally linear; R50 pulls the
+# fit).  The label diagnostic shows that the local pair R75/R150 brackets R100
+# with a linear-R0 interpolation of 3.20 cell mean / 5.51 RMSE, so this arm
+# removes the distant R50 anchor and tests the local scale interpolation.
+#
+# R100 (0.10 m) lies between the two training radii (0.075, 0.15 m); it is never
+# used for training or selection.  Same seed/loss/warm start as the other arms;
+# the only difference from the gauge-free baseline is include_r0_feature.
+inherits: nonideal_pbxw115_multi3_r0.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_local75_150_r0
+
+  cases:
+    - {case_id: r75_pbxw115_q0p1, role: train, charge_radius_m: 0.075,
+       cache: outputs/nonideal/cache/r75_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r150_pbxw115_q0p1, role: train, charge_radius_m: 0.150,
+       cache: outputs/nonideal/cache/r150_pbxw115_q0p1.npz, synthetic: false}
+    - {case_id: r100_pbxw115_q0p1, role: test, charge_radius_m: 0.100,
+       cache: outputs/nonideal/cache/r100_pbxw115_q0p1.npz, synthetic: false}

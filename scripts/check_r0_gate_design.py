@@ -46,7 +46,6 @@ from spherical_blast_pinn.contact_air.losses import (  # noqa: E402
 )
 from spherical_blast_pinn.contact_air.models import (  # noqa: E402
     AirNet,
-    TimeInput,
     air_fields_with_derivatives,
 )
 from spherical_blast_pinn.contact_air.trainer import describe_matches  # noqa: E402

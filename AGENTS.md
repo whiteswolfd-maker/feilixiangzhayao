@@ -112,6 +112,21 @@
 - 两阶段交替：空气阶段只更新 AirNet；接触阶段只更新 ContactNet。接触阶段用
   参数冻结、输入导数保留的 functional AirNet，不用 `no_grad`/整体 detach 包住
   物理残差。
+- 显式 `training_mode: joint` 实验入口：flow 项的 ContactNet 几何 detached，
+  ContactNet 只从 `contact_data_weight * L_contact_data` 得梯度；空气阶段与
+  接触阶段的隔离检查不变。`training.contact_inner_steps`（默认 1）在同一批
+  接触标签上追加 N-1 次 ContactNet-only Adam 更新，不重新采样、不消耗训练随机数、
+  不评估或更新 AirNet；`training.contact_learning_rate`（默认空）只设 ContactNet
+  的初始学习率。检查点 version 7；version 6 仍可用于 predict/evaluate，续训要求
+  保存的 `contact_inner_steps` 与当前配置一致。
+- 可选 gauge-free 形式 `networks.contact_output: separation_ratio`
+  （`R_c = R_sep exp(raw)`）配 `networks.contact.time_features: shock_progress`
+  （固定 `shock_progress_max` 的 `log(R_s/R0)` Chebyshev 基，不引入自由 R0 列）。
+  `training.contact_warm_start: interval_lower` 只用区间下界（标签）做一次多项式
+  初始化，随后仍是最小化区间 hinge；不消耗随机数、不生成中点。该形式是
+  两半径经验塌缩（`R_c/R_sep` 对 `log(R_s/R0)`），其 R100 数字在选择坐标时
+  用到了 R100 诊断，**必须在 R75/R150 上验证后才能作为论文泛化结论**；否则
+  只能作为诊断，并与 gauge-zero 基线一起报告。
 - 每次反传检查：目标网络有非零有限梯度、非目标网络无梯度、参数未移动。
 - 两个优化器持久存在；不要每轮重建。学习率覆盖顺序：配置 <
   `--learning-rate`（两个优化器）< `--contact-learning-rate`（只覆盖

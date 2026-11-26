@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import shutil
 import sys
 from pathlib import Path
@@ -27,7 +26,6 @@ for path in (_REPO_ROOT, _REPO_ROOT / "src", _REPO_ROOT / "scripts"):
         sys.path.insert(0, str(path))
 
 import diagnose_contact_gradients as diag  # noqa: E402
-from spherical_blast_pinn.contact_air.losses import schedule_weights  # noqa: E402
 from spherical_blast_pinn.contact_air.trainer import TrainingError  # noqa: E402
 
 _TERMS = ("pde", "contact_ic", "interface", "contact_data")

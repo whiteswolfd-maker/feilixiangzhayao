@@ -21,7 +21,6 @@ failed state check makes the process exit nonzero.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import sys

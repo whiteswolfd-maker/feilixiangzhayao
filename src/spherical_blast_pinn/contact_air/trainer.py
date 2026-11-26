@@ -18,7 +18,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -49,13 +51,10 @@ from .losses import (
 )
 from .mapping import build_geometry
 from .models import (
-    AirFields,
     AirNet,
     ContactFields,
     ContactNet,
-    JWLClosure,
     MillerClosure,
-    Scales,
     air_fields_with_derivatives,
     closure_from_precursor,
     scales_from_precursor,
@@ -67,14 +66,6 @@ class TrainingError(RuntimeError):
     """Training cannot start or an isolation check failed."""
 
 
-def _detach_fields(fields: AirFields) -> AirFields:
-    return AirFields(
-        density=fields.density.detach(), velocity=fields.velocity.detach(),
-        pressure=fields.pressure.detach(),
-        specific_energy=fields.specific_energy.detach(),
-    )
-
-
 def _detach_contact(fields: ContactFields) -> ContactFields:
     return ContactFields(
         radius=fields.radius.detach(), speed=fields.speed.detach(),
@@ -82,10 +73,6 @@ def _detach_contact(fields: ContactFields) -> ContactFields:
         pressure=fields.pressure.detach(),
         relative_volume=fields.relative_volume.detach(),
     )
-
-
-def _detach_derivatives(derivatives: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    return {name: value.detach() for name, value in derivatives.items()}
 
 
 def _full(value: float, like: torch.Tensor) -> torch.Tensor:
@@ -148,9 +135,30 @@ class TrainConfig:
     contact_smooth_l1_delta: float = 1.0
     contact_target: str = "interval"
     contact_point_scale: str = "separation_radius"
+    #: Extra ContactNet-only optimizer steps per environmental loop.  In the
+    #: joint/alternating stages the ContactNet objective is independent of the
+    #: AirNet parameters, so spending more inner steps on it is a pure
+    #: optimization change: no extra AirNet update, no extra sampling and no
+    #: extra random number draws.  ``1`` is the historical behaviour.
+    contact_inner_steps: int = 1
+    #: Optional separate initial Adam learning rate for ContactNet.  ``None``
+    #: means "same as learning_rate".  The CLI
+    #: ``--contact-learning-rate`` still overrides it after a resume.
+    contact_learning_rate: float | None = None
+    #: Optional one-time ContactNet initialisation before loop 1.
+    #: ``interval_lower`` fits the polynomial skip to the interval LOWER
+    #: bound (a label; the midpoint is never used) in the configured feature
+    #: space and zeroes the MLP output head.  It is a warm start, not a loss
+    #: term: every subsequent step still minimises the interval hinge.
+    contact_warm_start: str = "none"
     training_mode: str = "alternating"
     pressure_data_loss: str = "linear"
     pressure_boundary_loss: str = "linear"
+    #: Weight of the inverse-RH shock-boundary consistency term.  ``0`` keeps
+    #: the historical loss; the forward RH term is always present.
+    shock_consistency_weight: float = 0.0
+    #: Loop at which the consistency term is switched on (warm-up schedule).
+    shock_consistency_start_loop: int = 0
     physics_terms: str = "full"
 
     def __post_init__(self) -> None:
@@ -167,6 +175,14 @@ class TrainConfig:
             value = str(getattr(self, name))
             if value not in ("linear", "log"):
                 raise TrainingError(f"{name} must be 'linear' or 'log', got {value!r}")
+        if not math.isfinite(float(self.shock_consistency_weight)) or float(
+            self.shock_consistency_weight
+        ) < 0.0:
+            raise TrainingError(
+                "shock_consistency_weight must be finite and non-negative"
+            )
+        if int(self.shock_consistency_start_loop) < 0:
+            raise TrainingError("shock_consistency_start_loop must be non-negative")
         if not math.isfinite(float(self.validation_holdout_fraction)) or not (
             0.0 <= float(self.validation_holdout_fraction) < 1.0
         ):
@@ -207,6 +223,19 @@ class TrainConfig:
             raise TrainingError(
                 "contact_point_scale must be 'separation_radius' or 'cell_width'"
             )
+        if int(self.contact_inner_steps) < 1:
+            raise TrainingError("contact_inner_steps must be a positive integer")
+        if self.contact_learning_rate is not None:
+            rate = float(self.contact_learning_rate)
+            if not math.isfinite(rate) or rate <= 0.0:
+                raise TrainingError(
+                    "contact_learning_rate must be a finite positive number "
+                    "when it is set"
+                )
+        if self.contact_warm_start not in ("none", "interval_lower"):
+            raise TrainingError(
+                "contact_warm_start must be 'none' or 'interval_lower'"
+            )
         if self.training_mode not in ("alternating", "joint"):
             raise TrainingError(
                 "training_mode must be 'alternating' or 'joint'"
@@ -223,6 +252,12 @@ class TrainConfig:
             raise TrainingError(
                 "physics_terms='data_only' is implemented only for "
                 "training_mode='joint'"
+            )
+        if self.contact_target == "point" and self.training_mode != "alternating":
+            raise TrainingError(
+                "contact_target='point' is implemented only for "
+                "training_mode='alternating'; the joint contact term uses the "
+                "interval labels"
             )
 
 
@@ -244,6 +279,11 @@ def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]
 
     A completely missing description block is not treated as legacy metadata:
     it means the checkpoint cannot be verified at all, so it is rejected.
+
+    Only behavior-relevant keys participate.  Purely descriptive entries that a
+    later version added to ``describe()`` (for example ``r0_geometry_role``)
+    must not make an older checkpoint unreadable: the saved dict simply does
+    not contain them.
     """
     if saved is None:
         return False
@@ -257,16 +297,24 @@ def describe_matches(saved: Mapping[str, Any] | None, current: Mapping[str, Any]
         "r0_gate_rule": "none",
         "r0_input_mode": "raw",
         "include_r0_feature": True,
+        "scale_basis": "linear",
         "include_r0": True,
         "time_features": "linear",
         "chebyshev_degree": 0,
+        "shock_progress_max": 30.0,
     }
-    normalized = dict(saved)
-    normalized_current = dict(current)
-    for key, value in defaults.items():
-        normalized.setdefault(key, value)
-        normalized_current.setdefault(key, value)
-    return normalized == normalized_current
+    comparison_keys = frozenset(defaults) | {
+        "name", "inputs", "outputs", "geometry", "contact_output",
+        "width", "depth", "parameters",
+    }
+
+    def normalize(payload: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: payload[key] if key in payload else defaults.get(key, "<absent>")
+            for key in comparison_keys
+        }
+
+    return normalize(saved) == normalize(current)
 
 
 def seed_everything(seed: int) -> None:
@@ -394,8 +442,13 @@ class AlternatingTrainer:
         self.config = config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        contact_learning_rate = (
+            float(config.learning_rate)
+            if config.contact_learning_rate is None
+            else float(config.contact_learning_rate)
+        )
         self.opt_contact = torch.optim.Adam(
-            self.contact_net.parameters(), lr=float(config.learning_rate)
+            self.contact_net.parameters(), lr=contact_learning_rate
         )
         self.opt_air = torch.optim.Adam(
             self.air_net.parameters(), lr=float(config.learning_rate)
@@ -405,6 +458,7 @@ class AlternatingTrainer:
         self.loop = 0
         self.stage_state = "alternating"
         self.history = TrainingHistory()
+        self.warm_start_report: dict[str, Any] | None = None
         self._validation = self._build_validation()
         like = torch.zeros(1, 1, dtype=torch.float64)
         scored_cases = list(self.cases) + list(self.validation_cases)
@@ -474,6 +528,144 @@ class AlternatingTrainer:
         r0 = _full(case.charge_radius_m, t_flat).reshape(-1, 1)
         rs, ds = case.shock_tensors(t_flat)
         return r0, rs.reshape(-1, 1), ds.reshape(-1, 1)
+
+    def _shock_consistency_weight(self) -> float:
+        """Weight of the inverse-RH boundary term at the current loop."""
+        if self.loop < int(self.config.shock_consistency_start_loop):
+            return 0.0
+        return float(self.config.shock_consistency_weight)
+
+    def warm_start_contact_poly(self) -> dict[str, Any]:
+        """Fit ContactNet's polynomial skip once, before the first loop.
+
+        The target is the interval **lower** bound (a label; the midpoint is
+        never formed).  This is only an initialisation: every training step
+        still minimises the interval hinge, and the warm start consumes no
+        random numbers.  It is intended for the gauge-free
+        ``separation_ratio`` + ``shock_progress`` form, where the polynomial
+        is the natural precision carrier.
+        """
+        if self.config.contact_warm_start == "none":
+            return {}
+        if self.loop != 0:
+            return {}
+        net = self.contact_net
+        if (
+            getattr(net, "contact_output", None) != "separation_ratio"
+            or getattr(net, "time_features", None) != "shock_progress"
+            or getattr(net, "poly", None) is None
+        ):
+            raise TrainingError(
+                "contact_warm_start='interval_lower' requires "
+                "contact_output='separation_ratio', "
+                "time_features='shock_progress' and a polynomial skip"
+            )
+        pieces: list[tuple[torch.Tensor, torch.Tensor, np.ndarray, np.ndarray, float, float]] = []
+        for case in self.cases:
+            indices = case.contact.indices()
+            if indices.size == 0:
+                continue
+            times = np.asarray(case.contact.times[indices], dtype=np.float64)
+            keep = (times >= float(case.t0)) & (times <= float(case.t_end))
+            keep &= np.asarray(
+                [case.shock.has_slope(float(value)) for value in times], dtype=bool
+            )
+            indices = indices[keep]
+            times = times[keep]
+            if times.size == 0:
+                continue
+            radii = np.asarray(case.shock.position(times), dtype=np.float64)
+            r0 = float(case.charge_radius_m)
+            progress = np.log(radii / r0) / math.log(float(net.shock_progress_max))
+            x = 2.0 * torch.as_tensor(progress, dtype=torch.float64).reshape(-1, 1) - 1.0
+            features = net._chebyshev_terms(x)
+            r_sep = float(case.precursor["R_sep"])
+            if getattr(net, "include_r0_feature", False):
+                # Keep the warm-start design identical to the model's feature
+                # order.  'linear' appends one R0 column; 'tensor' appends the
+                # tensor product R0 * T_k(x), which lets the scale difference
+                # vary with x.  With several training radii the scale columns
+                # are identifiable; with one radius they are collinear with
+                # the bias and the ridge fit leaves them at zero.
+                r0_feature = (
+                    r0 / r_sep
+                    if getattr(net, "r0_input_mode", "raw") == "separation_radius"
+                    else r0
+                )
+                if getattr(net, "scale_basis", "linear") == "tensor":
+                    features = torch.cat(
+                        [features, features * float(r0_feature)], dim=1
+                    )
+                else:
+                    features = torch.cat(
+                        [
+                            features,
+                            torch.full(
+                                (features.shape[0], 1), float(r0_feature),
+                                dtype=features.dtype, device=features.device,
+                            ),
+                        ],
+                        dim=1,
+                    )
+            low = np.asarray(case.contact.low[indices], dtype=np.float64)
+            up = np.asarray(case.contact.up[indices], dtype=np.float64)
+            widths = up - low
+            positive = widths[widths > 0.0]
+            cell = float(np.median(positive)) if positive.size else r0 / 500.0
+            target = torch.as_tensor(
+                np.log(low / r_sep), dtype=torch.float64
+            ).reshape(-1)
+            pieces.append((features, target, low, up, cell, r_sep))
+        if not pieces:
+            raise TrainingError(
+                "contact_warm_start has no usable contact labels in [t0, t_end]"
+            )
+        design = torch.cat(
+            [
+                torch.cat([features, torch.ones(features.shape[0], 1, dtype=features.dtype)], dim=1)
+                for features, _target, _low, _up, _cell, _rsep in pieces
+            ],
+            dim=0,
+        )
+        target = torch.cat([target for _f, target, _l, _u, _c, _r in pieces], dim=0)
+        ridge = 1.0e-8
+        gram = design.T @ design + ridge * torch.eye(
+            design.shape[1], dtype=design.dtype
+        )
+        coefficients = torch.linalg.solve(gram, design.T @ target)
+        with torch.no_grad():
+            net.poly.weight.copy_(coefficients[:-1].reshape(1, -1))
+            net.poly.bias.copy_(coefficients[-1].reshape(1))
+            # Keep the warm start exactly polynomial; the MLP output head is
+            # zeroed so it starts from a smooth base and can learn a residual.
+            linears = [m for m in net.net if isinstance(m, torch.nn.Linear)]
+            if linears:
+                linears[-1].weight.zero_()
+                linears[-1].bias.zero_()
+        raw = design @ coefficients
+        offset = 0
+        violations: list[np.ndarray] = []
+        for _features, _target, low, up, cell, r_sep in pieces:
+            count = low.size
+            radius = r_sep * np.exp(raw[offset: offset + count].detach().numpy())
+            violation = np.maximum(low - radius, 0.0) + np.maximum(radius - up, 0.0)
+            violations.append(violation / cell)
+            offset += count
+        values = np.concatenate(violations)
+        report = {
+            "method": "interval_lower",
+            "n_labels": int(values.size),
+            "mean_violation_cells": float(np.mean(values)),
+            "rmse_violation_cells": float(np.sqrt(np.mean(values ** 2))),
+            "max_violation_cells": float(np.max(values)),
+        }
+        print(
+            "ContactNet warm start (interval lower bound): "
+            f"{values.size} labels, mean {report['mean_violation_cells']:.3f} cell, "
+            f"RMSE {report['rmse_violation_cells']:.3f} cell"
+        )
+        self.warm_start_report = report
+        return report
 
     def _miller_pressure(
         self, case: CaseData, times: torch.Tensor, *, create_graph: bool
@@ -606,6 +798,7 @@ class AlternatingTrainer:
             right = right_loss(
                 net=self.air_net, batch=batch, case=case, scales=scales,
                 pressure_loss=self.config.pressure_boundary_loss,
+                consistency_weight=self._shock_consistency_weight(),
             )
             if batch.t_data.numel():
                 r0d, rsd, dsd = self._contact_inputs(case, batch.t_data)
@@ -764,7 +957,6 @@ class AlternatingTrainer:
         self._clip()
         self.opt_contact.step()
         self._restore_if_changed(self.air_net, air_before, "AirNet")
-        self.last_contact_terms = terms_by_case
         if return_terms:
             return contact_total, terms_by_case
         return contact_total
@@ -863,33 +1055,85 @@ class AlternatingTrainer:
             right = right_loss(
                 net=self.air_net, batch=batch, case=case, scales=scales,
                 pressure_loss=self.config.pressure_boundary_loss,
+                consistency_weight=self._shock_consistency_weight(),
             )
             flow = combine_air(
                 pde=pde, ic=zero, interface=interface, right=right, data=data,
                 lambda_pde=lambda_pde, lambda_data=lambda_data,
             )
 
-        if batch.t_contact.numel():
-            r0c, rsc, dsc = self._contact_inputs(case, batch.t_contact)
-            c_contact = self.contact_net(
-                batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
-                time_input=case.time_input, create_graph=True,
-            )
-            contact_data = contact_data_loss(
-                c_contact, batch, case,
-                normalization=self.config.contact_normalization,
-                loss_shape=self.config.contact_loss_shape,
-                beta=self.config.contact_loss_beta,
-                delta=self.config.contact_smooth_l1_delta,
-            )
-            contact = TermResult(
-                total=float(self.config.contact_data_weight) * contact_data.total,
-                counts=dict(contact_data.counts),
-                parts=dict(contact_data.parts),
-            )
-        else:
-            contact = zero
+        contact = self._contact_term(case, batch)
         return flow, contact
+
+    def _contact_term(self, case: CaseData, batch: CaseBatch) -> TermResult:
+        """ContactNet's interval-supervision term for one case batch.
+
+        This is the only term that carries a ContactNet gradient in joint
+        mode.  It is factored out so the extra ContactNet inner steps can be
+        evaluated without rebuilding the (much more expensive) flow graph.
+        """
+        if not batch.t_contact.numel():
+            return TermResult(
+                total=torch.zeros((), dtype=torch.float64),
+                counts={"contact_data": 0},
+            )
+        closure = self._closures[case.case_id]
+        r0c, rsc, dsc = self._contact_inputs(case, batch.t_contact)
+        c_contact = self.contact_net(
+            batch.t_contact.reshape(-1, 1), r0c, rsc, dsc, closure,
+            time_input=case.time_input, create_graph=True,
+        )
+        contact_data = contact_data_loss(
+            c_contact, batch, case,
+            normalization=self.config.contact_normalization,
+            loss_shape=self.config.contact_loss_shape,
+            beta=self.config.contact_loss_beta,
+            delta=self.config.contact_smooth_l1_delta,
+        )
+        return TermResult(
+            total=float(self.config.contact_data_weight) * contact_data.total,
+            counts=dict(contact_data.counts),
+            parts=dict(contact_data.parts),
+        )
+
+    def _contact_only_total(self, batches) -> TermResult:
+        """Mean ContactNet interval loss over the loop's case batches.
+
+        Only ContactNet parameters are involved; the AirNet is never evaluated
+        and no random number is consumed, so extra inner steps do not change
+        the sampling distribution or the loop's RNG state.
+        """
+        results = [self._contact_term(case, batch) for case, batch in batches]
+        return _summarise(results, batches[0][1].t_ic)
+
+    def _contact_inner_updates(self, batches, first: TermResult) -> TermResult:
+        """Run the extra ContactNet-only steps after the loop's first update.
+
+        ``first`` is the contact term that was already backpropagated in the
+        loop's shared backward.  With ``contact_inner_steps=1`` this is a
+        no-op (the historical behaviour).  Each extra step keeps the AirNet
+        frozen and verifies that no AirNet gradient or parameter movement
+        occurred, exactly like the ordinary contact stage.
+        """
+        extra = int(self.config.contact_inner_steps) - 1
+        if extra <= 0:
+            return first
+        current = first
+        air_before = self._parameter_snapshot(self.air_net)
+        for _ in range(extra):
+            self.opt_contact.zero_grad(set_to_none=True)
+            self.opt_air.zero_grad(set_to_none=True)
+            current = self._contact_only_total(batches)
+            if not bool(torch.isfinite(current.total)):
+                raise TrainingError("ContactNet inner-step loss is not finite")
+            current.total.backward()
+            self._check_target_gradients(
+                self.contact_net, self.air_net, stage="contact-inner"
+            )
+            self._clip()
+            self.opt_contact.step()
+            self._restore_if_changed(self.air_net, air_before, "AirNet")
+        return current
 
     def joint_step(self) -> dict[str, Any]:
         """One simultaneous flow + interface update.
@@ -932,12 +1176,16 @@ class AlternatingTrainer:
         self._clip()
         self.opt_air.step()
         self.opt_contact.step()
+        # ContactNet receives exactly one gradient from the shared backward;
+        # the extra inner steps are ContactNet-only refinements on the same
+        # already-sampled contact labels (no new RNG, no AirNet evaluation).
+        contact_total = self._contact_inner_updates(batches, contact_total)
         self.loop += 1
-        parts = {**flow_total.parts, **contact_total.parts}
-        counts = {**flow_total.counts, **contact_total.counts}
+        self.stage_state = "joint"
         record = {
             "loop": self.loop,
             "training_mode": "joint",
+            "contact_inner_steps": int(self.config.contact_inner_steps),
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
@@ -975,12 +1223,15 @@ class AlternatingTrainer:
             return self.joint_step()
         batches = self._batches()
         air_total, lambda_pde, lambda_data = self._air_update(batches)
-        contact_total = self.contact_update(
-            batches, lambda_pde=lambda_pde, lambda_data=lambda_data
-        )
+        contact_total = None
+        for _ in range(int(self.config.contact_inner_steps)):
+            contact_total = self.contact_update(
+                batches, lambda_pde=lambda_pde, lambda_data=lambda_data
+            )
         self.loop += 1
         record = {
             "loop": self.loop,
+            "contact_inner_steps": int(self.config.contact_inner_steps),
             "physics_terms": self.config.physics_terms,
             "phase_weighting": "uniform",
             "contact_normalization": self.config.contact_normalization,
@@ -1132,6 +1383,8 @@ class AlternatingTrainer:
         target = self.config.loops if loops is None else int(loops)
         if target < self.loop:
             raise TrainingError(f"target loops {target} is below current loop {self.loop}")
+        if self.loop == 0 and self.config.contact_warm_start != "none":
+            self.warm_start_contact_poly()
         records = []
         while self.loop < target:
             record = self.step()
@@ -1176,6 +1429,7 @@ class AlternatingTrainer:
             "loops": self.loop,
             "history": self.history.as_dict(),
             "last_validation": self.evaluate(),
+            "contact_warm_start": self.warm_start_report,
         }
 
     # -- checkpoint ------------------------------------------------------
@@ -1323,7 +1577,12 @@ class AlternatingTrainer:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format": "spherical_blast_pinn.contact_air_checkpoint",
-            "version": 6,
+            # Version 7 adds the ContactNet inner-step / separate-learning-rate
+            # training contract to the saved config.  The network payload and
+            # the physics are unchanged, so version-6 checkpoints remain
+            # readable for prediction and can be resumed only with the
+            # historical contact_inner_steps=1 (checked in ``load``).
+            "version": 7,
             "loop": self.loop,
             "stage_state": self.stage_state,
             "contact_net": self.contact_net.state_dict(),
@@ -1354,7 +1613,21 @@ class AlternatingTrainer:
             "numpy_rng": np.random.get_state(),
             "python_rng": random.getstate(),
         }
-        torch.save(payload, path)
+        # Write to a temporary file in the same directory and atomically
+        # replace the destination.  ``last.pt`` is rewritten every
+        # checkpoint_every loops; a crash or full disk during a direct
+        # ``torch.save`` would otherwise leave a truncated (unloadable) file
+        # in place of the last good checkpoint.
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        os.close(descriptor)
+        try:
+            torch.save(payload, temporary)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
         return path
 
     def load(self, path: Path | str) -> dict[str, Any]:
@@ -1362,12 +1635,14 @@ class AlternatingTrainer:
         payload = torch.load(path, map_location="cpu", weights_only=False)
         if payload.get("format") != "spherical_blast_pinn.contact_air_checkpoint":
             raise TrainingError(f"{path}: not a contact-air checkpoint")
-        if payload.get("version") != 6:
+        version = payload.get("version")
+        if version not in (6, 7):
             raise TrainingError(
-                f"{path}: checkpoint version {payload.get('version')!r} is not "
-                "supported. Retrain: version 6 records the product_model "
-                "(JWL isentropic or Miller afterburn) closure; version-5 "
-                "checkpoints are TNT-isentropic only"
+                f"{path}: checkpoint version {version!r} is not supported. "
+                "Retrain: version 6 records the product_model (JWL isentropic "
+                "or Miller afterburn) closure; version 7 additionally records "
+                "the ContactNet inner-step and separate-learning-rate training "
+                "contract. Version-5 checkpoints are TNT-isentropic only"
             )
         expected = [case.case_id for case in self.cases]
         if list(payload.get("case_ids", [])) != expected:
@@ -1441,12 +1716,27 @@ class AlternatingTrainer:
                     f"{path}: checkpoint {key}={saved!r} does not match the "
                     f"current {current!r}; the contact-loss convention changed"
                 )
+        saved = saved_config.get("contact_inner_steps", 1)
+        if int(saved) != int(self.config.contact_inner_steps):
+            raise TrainingError(
+                f"{path}: checkpoint contact_inner_steps={saved!r} does not "
+                f"match the current {self.config.contact_inner_steps!r}; the "
+                "ContactNet optimization budget changed"
+            )
         saved = saved_config.get("pressure_data_loss", "linear")
         current = self.config.pressure_data_loss
         if str(saved) != str(current):
             raise TrainingError(
                 f"{path}: checkpoint pressure_data_loss={saved!r} does not match "
                 f"the current {current!r}; the pressure data loss changed"
+            )
+        saved = saved_config.get("training_mode", "alternating")
+        current = self.config.training_mode
+        if str(saved) != str(current):
+            raise TrainingError(
+                f"{path}: checkpoint training_mode={saved!r} does not match "
+                f"the current {current!r}; alternating and joint have different "
+                "ContactNet objectives (IC/interface/PDE vs interval data only)"
             )
         saved = saved_config.get("physics_terms", "full")
         current = self.config.physics_terms

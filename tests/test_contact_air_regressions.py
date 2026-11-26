@@ -265,9 +265,8 @@ def test_a_gap_does_not_create_a_sampling_interval():
 
 
 def test_sampling_refuses_a_trajectory_without_supersonic_times():
-    import dataclasses
     from spherical_blast_pinn.contact_air.geometry import ShockTrajectory
-    from spherical_blast_pinn.contact_air.sampling import SamplingError, sample_case_batch
+    from spherical_blast_pinn.contact_air.sampling import SamplingError
 
     case = synthetic_case_for(0.05, n_frames=7, n_radial=800)
     constant = ShockTrajectory.from_arrays(
@@ -448,9 +447,7 @@ def test_prediction_refuses_incompatible_network_convention(tmp_path):
 
 
 def test_right_boundary_sampling_excludes_plateau_and_subsonic_times():
-    import dataclasses
     from spherical_blast_pinn.contact_air.geometry import ShockTrajectory
-    from spherical_blast_pinn.contact_air.sampling import sample_case_batch
 
     case = synthetic_case_for(0.05, n_frames=9, n_radial=800)
     times = np.asarray(case.shock.times)
