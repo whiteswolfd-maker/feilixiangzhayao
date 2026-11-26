@@ -1,0 +1,19 @@
+# Best-contact base (separation_ratio + shock_progress, no raw R0) plus the
+# two field fixes verified on 2026-11-26:
+#   1. universal closure-pressure correction calibrated on R50 only;
+#   2. log density data loss.
+#
+# This is the control for nonideal_pbxw115_original_fix.yaml: same field fixes,
+# but the contact parameterization that reaches the cross-radius data floor
+# (7.198 cell / 0.083% R_s on R100).  It is still a development result: R100
+# has been used for earlier selection and is not a strict blind test.
+inherits: nonideal_pbxw115_sepcoord_nor0.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_sepcoord_fix
+
+  training:
+    density_data_loss: log
+    closure_pressure_correction:
+      x: [0.255, 0.320, 0.385, 0.455, 0.520, 0.585, 0.650, 0.715, 0.785, 0.850, 0.915]
+      factor: [0.1150, 0.2040, 0.3650, 0.6270, 1.0210, 1.5170, 2.0090, 2.6130, 2.4880, 2.0810, 2.3820]

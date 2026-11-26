@@ -435,6 +435,7 @@ def air_data_loss(
     *,
     functional: bool = False,
     pressure_loss: str = "linear",
+    density_loss: str = "linear",
 ) -> TermResult:
     """Per-field masked data loss with the position mapping from ``R_c``/``R_s``."""
     if batch.t_data.numel() == 0:
@@ -460,6 +461,8 @@ def air_data_loss(
     )
     if pressure_loss not in ("linear", "log"):
         raise LossError(f"unknown pressure_data_loss {pressure_loss!r}")
+    if density_loss not in ("linear", "log"):
+        raise LossError(f"unknown density_data_loss {density_loss!r}")
     total = _zero(fields.density)
     counts: dict[str, int] = {}
     parts: dict[str, float] = {}
@@ -478,6 +481,16 @@ def air_data_loss(
             pred_floor = 1.0  # Pa; negligible against p_amb ~ 1e5 Pa
             pred_use = torch.log(torch.clamp(pred, min=pred_floor))
             target_use = torch.log(torch.clamp(target, min=target_floor))
+            term, count = _masked_mse(
+                pred_use, target_use, mask & inside, 1.0
+            )
+        elif name == "rho" and density_loss == "log":
+            # Relative density error: the linear rho_a_sep scale is dominated
+            # by the early dense air and under-weights the late low-density
+            # layer.  Density is strictly positive, so the log needs no
+            # ambient floor; a tiny positive floor only keeps autograd finite.
+            pred_use = torch.log(torch.clamp(pred, min=1.0e-12))
+            target_use = torch.log(torch.clamp(target, min=1.0e-12))
             term, count = _masked_mse(
                 pred_use, target_use, mask & inside, 1.0
             )

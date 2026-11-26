@@ -422,6 +422,27 @@ def _networks(section: Mapping[str, Any]):
     return contact, air
 
 
+def _closure_correction(
+    payload: Any,
+) -> tuple[tuple[float, float], ...] | None:
+    """Parse the optional ``x``/``factor`` closure-correction table."""
+    if payload is None:
+        return None
+    if isinstance(payload, Mapping):
+        xs = payload.get("x")
+        factors = payload.get("factor")
+        if xs is None or factors is None:
+            raise CommandError(
+                "closure_pressure_correction mapping needs 'x' and 'factor'"
+            )
+        if len(xs) != len(factors):
+            raise CommandError(
+                "closure_pressure_correction 'x' and 'factor' lengths differ"
+            )
+        return tuple((float(x), float(f)) for x, f in zip(xs, factors))
+    return tuple((float(entry[0]), float(entry[1])) for entry in payload)
+
+
 def _train_config(
     section: Mapping[str, Any], loops: int | None,
     contact_data_weight: float | None = None,
@@ -481,6 +502,15 @@ def _train_config(
         ),
         "pressure_boundary_loss": str(
             training.get("pressure_boundary_loss", "linear")
+        ),
+        "density_data_loss": str(
+            training.get("density_data_loss", "linear")
+        ),
+        "closure_pressure_correction": _closure_correction(
+            training.get("closure_pressure_correction")
+        ),
+        "closure_correction_shock_progress_max": float(
+            training.get("closure_correction_shock_progress_max", 30.0)
         ),
         "shock_consistency_weight": float(
             training.get("shock_consistency_weight", 0.0)

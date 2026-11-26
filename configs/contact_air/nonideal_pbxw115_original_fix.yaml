@@ -1,0 +1,43 @@
+# Original bounded_rs design + the two field fixes verified on 2026-11-26.
+#
+# ContactNet is unchanged from nonideal_pbxw115.yaml:
+#   bounded_rs + chebyshev_30 + raw R0 + joint.
+# The raw-R0 column is still a single-radius gauge; this run measures the
+# original contact parameterization with the field fixes, not a new contact
+# geometry.
+#
+# Field fixes:
+#   1. closure_pressure_correction: the uniform-release Miller pressure is not
+#      the contact pressure.  The measured/closure ratio is a function of the
+#      shock progress x=log(R_s/R0)/log(30), not of the charge radius: the R50
+#      and R100 ratios agree to 1-3% for x<0.8 and 11% at x~0.9.  The table
+#      below is calibrated on the R50 training case only and is applied
+#      unchanged to every case (including the R100 test).  It is a closure
+#      calibration, not a per-case label fit.
+#   2. density_data_loss: log.  The linear rho_a_sep scale is dominated by the
+#      early dense air and under-weights the late low-density layer.
+#   3. AirNet include_r0: false.  With R50 only, the raw-R0 first-layer column
+#      is collinear with the bias (gauge); removing it is a gauge fix, not a
+#      physics change.  The contact net keeps its original raw R0.
+#
+# Optimization: contact_inner_steps + contact lr 2e-4.  The interval_lower
+# warm start is implemented only for separation_ratio+shock_progress (the
+# original bounded_rs/chebyshev path has no warm start), so it is not used
+# here; the comparison to the production run is therefore not warm-start-free
+# vs warm-started, only the field fixes and the contact optimizer settings.
+inherits: nonideal_pbxw115.yaml
+
+contact_air:
+  output_dir: outputs/contact_air_pbxw115_original_fix
+
+  networks:
+    air:
+      include_r0: false
+
+  training:
+    contact_inner_steps: 1
+    contact_learning_rate: 2.0e-4
+    density_data_loss: log
+    closure_pressure_correction:
+      x: [0.255, 0.320, 0.385, 0.455, 0.520, 0.585, 0.650, 0.715, 0.785, 0.850, 0.915]
+      factor: [0.1150, 0.2040, 0.3650, 0.6270, 1.0210, 1.5170, 2.0090, 2.6130, 2.4880, 2.0810, 2.3820]

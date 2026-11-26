@@ -154,6 +154,20 @@ class TrainConfig:
     training_mode: str = "alternating"
     pressure_data_loss: str = "linear"
     pressure_boundary_loss: str = "linear"
+    #: Density data-loss shape.  ``log`` compares log(rho) and therefore weights
+    #: the low-density late-time air like a relative error instead of the
+    #: separation-scale linear residual, which is dominated by the early field.
+    density_data_loss: str = "linear"
+    #: Optional closure-pressure multiplicative correction, stored as
+    #: ``((x, factor), ...)`` with ``x=log(R_s/R0)/log(30)``.  It is a closure
+    #: calibration (the uniform-release pressure is not the contact pressure),
+    #: never a per-case label fit; an empty value leaves the historical closure.
+    closure_pressure_correction: tuple[tuple[float, float], ...] | None = None
+    #: Denominator scale of the correction's x coordinate,
+    #: ``x=log(R_s/R0)/log(scale)``.  It is explicit so a future config with a
+    #: different shock-progress normalisation cannot silently reuse the table
+    #: on a different coordinate.
+    closure_correction_shock_progress_max: float = 30.0
     #: Weight of the inverse-RH shock-boundary consistency term.  ``0`` keeps
     #: the historical loss; the forward RH term is always present.
     shock_consistency_weight: float = 0.0
@@ -171,10 +185,48 @@ class TrainConfig:
             raise TrainingError("learning_rate must be positive")
         if self.n_schedule <= 0:
             raise TrainingError("n_schedule must be positive")
-        for name in ("pressure_data_loss", "pressure_boundary_loss"):
+        for name in (
+            "pressure_data_loss", "pressure_boundary_loss", "density_data_loss",
+        ):
             value = str(getattr(self, name))
             if value not in ("linear", "log"):
                 raise TrainingError(f"{name} must be 'linear' or 'log', got {value!r}")
+        if self.closure_pressure_correction is not None:
+            table: list[tuple[float, float]] = []
+            for entry in self.closure_pressure_correction:
+                try:
+                    x_value, factor = entry
+                except (TypeError, ValueError) as exc:
+                    raise TrainingError(
+                        "closure_pressure_correction entries must be (x, factor) pairs"
+                    ) from exc
+                x_value = float(x_value)
+                factor = float(factor)
+                if not (math.isfinite(x_value) and math.isfinite(factor)):
+                    raise TrainingError(
+                        "closure_pressure_correction values must be finite"
+                    )
+                if factor <= 0.0:
+                    raise TrainingError(
+                        "closure_pressure_correction factors must be positive"
+                    )
+                table.append((x_value, factor))
+            if len(table) < 2:
+                raise TrainingError(
+                    "closure_pressure_correction needs at least two knots"
+                )
+            if any(b[0] <= a[0] for a, b in zip(table, table[1:])):
+                raise TrainingError(
+                    "closure_pressure_correction x knots must be strictly increasing"
+                )
+            object.__setattr__(
+                self, "closure_pressure_correction", tuple(table)
+            )
+        correction_scale = float(self.closure_correction_shock_progress_max)
+        if not math.isfinite(correction_scale) or correction_scale <= 1.0:
+            raise TrainingError(
+                "closure_correction_shock_progress_max must be finite and > 1"
+            )
         if not math.isfinite(float(self.shock_consistency_weight)) or float(
             self.shock_consistency_weight
         ) < 0.0:
@@ -470,6 +522,24 @@ class AlternatingTrainer:
             case.case_id: scales_from_precursor(case.precursor, like=like)
             for case in scored_cases
         }
+        if config.closure_pressure_correction is not None:
+            non_miller = [
+                case_id for case_id, closure in self._closures.items()
+                if not isinstance(closure, MillerClosure)
+            ]
+            if non_miller:
+                raise TrainingError(
+                    "closure_pressure_correction is only defined for the Miller "
+                    f"closure; these cases are not Miller: {sorted(non_miller)}"
+                )
+        self._closure_correction_x: torch.Tensor | None = None
+        self._closure_correction_f: torch.Tensor | None = None
+        if config.closure_pressure_correction is not None:
+            knots = torch.tensor(
+                config.closure_pressure_correction, dtype=torch.float64
+            )
+            self._closure_correction_x = knots[:, 0].contiguous()
+            self._closure_correction_f = knots[:, 1].contiguous()
 
     # -- batches ---------------------------------------------------------
     def _batches(
@@ -699,6 +769,27 @@ class AlternatingTrainer:
             V = V.detach()
             dVdt = dVdt.detach()
         p_grid = closure.pressure_profile(t_grid, V, dVdt)
+        if self._closure_correction_x is not None:
+            # The uniform-release Miller pressure is not the contact pressure;
+            # its ratio to the measured contact pressure is a function of the
+            # shock progress, not of the charge radius (verified on R50/R100:
+            # the R50/R100 ratio agrees to 1-3% for x<0.8).  The table is
+            # calibrated on the R50 training case only and applied unchanged to
+            # every case.  It is a closure calibration, not a label-fit.
+            x_grid = torch.log(
+                torch.clamp(rsg.reshape(-1), min=1.0e-30)
+                / torch.clamp(r0g.reshape(-1), min=1.0e-30)
+            ) / math.log(float(self.config.closure_correction_shock_progress_max))
+            xs = self._closure_correction_x.to(x_grid)
+            fs = self._closure_correction_f.to(x_grid)
+            x_clamped = torch.clamp(x_grid, float(xs[0]), float(xs[-1]))
+            index = torch.searchsorted(xs, x_clamped.detach(), right=True)
+            index = torch.clamp(index, 1, int(xs.numel()) - 1)
+            left = xs[index - 1]
+            right = xs[index]
+            weight = (x_clamped - left) / (right - left)
+            factor = fs[index - 1] + weight * (fs[index] - fs[index - 1])
+            p_grid = p_grid * factor
         t_clamped = torch.clamp(t_flat, min=t_grid[0], max=t_grid[-1])
         index = torch.searchsorted(t_grid, t_clamped, right=True)
         index = torch.clamp(index, 1, n_grid - 1)
@@ -813,6 +904,7 @@ class AlternatingTrainer:
                 air_data_loss(
                     self.air_net, batch, case, scales, c_data,
                     pressure_loss=self.config.pressure_data_loss,
+                    density_loss=self.config.density_data_loss,
                 )
                 if c_data is not None else
                 TermResult(total=torch.zeros((), dtype=torch.float64))
@@ -1007,6 +1099,7 @@ class AlternatingTrainer:
             data = air_data_loss(
                 self.air_net, batch, case, scales, _detach_contact(c_data),
                 pressure_loss=self.config.pressure_data_loss,
+                density_loss=self.config.density_data_loss,
             )
         else:
             data = zero
@@ -1723,12 +1816,48 @@ class AlternatingTrainer:
                 f"match the current {self.config.contact_inner_steps!r}; the "
                 "ContactNet optimization budget changed"
             )
-        saved = saved_config.get("pressure_data_loss", "linear")
-        current = self.config.pressure_data_loss
-        if str(saved) != str(current):
+        for key, default in (
+            ("pressure_data_loss", "linear"),
+            ("pressure_boundary_loss", "linear"),
+            ("density_data_loss", "linear"),
+        ):
+            saved = saved_config.get(key, default)
+            current = getattr(self.config, key)
+            if str(saved) != str(current):
+                raise TrainingError(
+                    f"{path}: checkpoint {key}={saved!r} does not match "
+                    f"the current {current!r}; the data/boundary loss changed"
+                )
+        saved = saved_config.get("shock_consistency_weight", 0.0)
+        if float(saved) != float(self.config.shock_consistency_weight):
             raise TrainingError(
-                f"{path}: checkpoint pressure_data_loss={saved!r} does not match "
-                f"the current {current!r}; the pressure data loss changed"
+                f"{path}: checkpoint shock_consistency_weight={saved!r} does "
+                f"not match the current {self.config.shock_consistency_weight!r}"
+            )
+        saved = saved_config.get("shock_consistency_start_loop", 0)
+        if int(saved) != int(self.config.shock_consistency_start_loop):
+            raise TrainingError(
+                f"{path}: checkpoint shock_consistency_start_loop={saved!r} "
+                f"does not match the current "
+                f"{self.config.shock_consistency_start_loop!r}"
+            )
+        saved = saved_config.get("closure_correction_shock_progress_max", 30.0)
+        if float(saved) != float(self.config.closure_correction_shock_progress_max):
+            raise TrainingError(
+                f"{path}: checkpoint closure_correction_shock_progress_max="
+                f"{saved!r} does not match the current "
+                f"{self.config.closure_correction_shock_progress_max!r}"
+            )
+        saved_correction = saved_config.get("closure_pressure_correction")
+        current_correction = self.config.closure_pressure_correction
+        saved_pairs = (
+            None if saved_correction is None
+            else tuple((float(x), float(f)) for x, f in saved_correction)
+        )
+        if saved_pairs != current_correction:
+            raise TrainingError(
+                f"{path}: checkpoint closure_pressure_correction does not "
+                "match the current table; the closure target changed"
             )
         saved = saved_config.get("training_mode", "alternating")
         current = self.config.training_mode
